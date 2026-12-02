@@ -43,7 +43,8 @@ d, err := audioduration.Duration(f, typ)
 ```
 
 `Detect` recognizes the format from the file's magic bytes and rewinds the
-reader to offset 0 before returning.
+reader to offset 0 before returning. It covers every format listed under
+[Supported formats](#supported-formats).
 
 ## Errors
 
@@ -60,6 +61,13 @@ When an exported parser (`Duration`, `Detect`, `FLAC`, `Mp4`, `Mp3`, `Ogg`,
 `DSD`, `Wav`, `AAC`, `WebM`) returns `err == nil`, the duration is guaranteed to
 be finite and strictly positive. A parser never returns `(0, nil)` or a
 `NaN`/`Inf` duration.
+
+## Testing
+
+Coverage for the supported formats is owned by this repository: `samples/`
+holds the fixtures and `matrix_test.go` is the format matrix. Consumers only
+need to test their own transport or storage layer; tests here do not invoke
+`ffmpeg` or `ffprobe`.
 
 ## Supported formats
 

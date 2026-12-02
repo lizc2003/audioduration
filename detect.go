@@ -28,6 +28,8 @@ func Detect(file io.ReadSeeker) (int, error) {
 			return TypeFlac, nil
 		case "OggS":
 			return TypeOgg, nil
+		case "DSD ":
+			return TypeDsd, nil
 		}
 	}
 	if n >= 4 && head[0] == 0x1A && head[1] == 0x45 && head[2] == 0xDF && head[3] == 0xA3 {

@@ -24,6 +24,7 @@ func TestDetectSamples(t *testing.T) {
 		{"samples/sample.opus", TypeOgg},
 		{"samples/sample.aac", TypeAac},
 		{"samples/sample.webm", TypeWebM},
+		{"samples/sample.dsf", TypeDsd},
 	}
 	for _, tc := range cases {
 		f, err := os.Open(tc.path)
