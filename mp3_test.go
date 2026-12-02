@@ -1,0 +1,130 @@
+package audioduration
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"math"
+	"os"
+	"testing"
+)
+
+func makeMP3Frame(bitRateIndex byte) []byte {
+	const (
+		sampleRate      = 44100
+		samplesPerFrame = 1152
+	)
+	bitRate := getBitRate(mpeg1, layerIII, bitRateIndex)
+	frameLen := samplesPerFrame / 8 * bitRate * 1000 / sampleRate
+	frame := make([]byte, frameLen)
+	frame[0] = 0xFF
+	frame[1] = 0xFB // MPEG-1, Layer III, no CRC
+	frame[2] = bitRateIndex << 4
+	frame[3] = 0
+	return frame
+}
+
+func TestMp3VBRWithoutXing(t *testing.T) {
+	var stream []byte
+	for i := 0; i < 3; i++ {
+		stream = append(stream, makeMP3Frame(9)...) // 128 kbps
+	}
+	for i := 0; i < 3; i++ {
+		stream = append(stream, makeMP3Frame(5)...) // 64 kbps
+	}
+	if _, err := Mp3(bytes.NewReader(stream)); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("error = %v, want ErrUnsupportedFormat", err)
+	}
+}
+
+func TestMp3InconsistentXing(t *testing.T) {
+	data, err := os.ReadFile("samples/sample_vbr.mp3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := bytes.Index(data[45:], []byte("Info"))
+	if idx < 0 {
+		t.Fatal("Info header not found")
+	}
+	idx += 45
+	binary.BigEndian.PutUint32(data[idx+4:idx+8], 0x1) // frame count only
+	binary.BigEndian.PutUint32(data[idx+8:idx+12], 10) // wrong frame count
+
+	if _, err := Mp3(bytes.NewReader(data)); !errors.Is(err, ErrInconsistentDuration) {
+		t.Fatalf("error = %v, want ErrInconsistentDuration", err)
+	}
+}
+
+func TestMp3ID3v1Tail(t *testing.T) {
+	data, err := os.ReadFile("samples/sample.mp3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := Mp3(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag := make([]byte, 128)
+	copy(tag, "TAG")
+	withTag := append(append([]byte{}, data...), tag...)
+
+	got, err := Mp3(bytes.NewReader(withTag))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(got-want) > 1e-9 {
+		t.Fatalf("duration with ID3v1 = %v, want %v", got, want)
+	}
+}
+
+func TestMp3ID3v2ExceedsFile(t *testing.T) {
+	b := make([]byte, 10)
+	copy(b, "ID3")
+	b[3] = 4
+	for i := 6; i < 10; i++ {
+		b[i] = 0x7f
+	}
+	if _, err := Mp3(bytes.NewReader(b)); !errors.Is(err, ErrInvalidMedia) {
+		t.Fatalf("error = %v, want ErrInvalidMedia", err)
+	}
+}
+
+func TestMp3ZeroFrameXing(t *testing.T) {
+	data, err := os.ReadFile("samples/sample_vbr.mp3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := bytes.Index(data[45:], []byte("Info"))
+	if idx < 0 {
+		t.Fatal("Info header not found")
+	}
+	idx += 45
+	binary.BigEndian.PutUint32(data[idx+4:idx+8], 0x1)
+	binary.BigEndian.PutUint32(data[idx+8:idx+12], 0)
+
+	if _, err := Mp3(bytes.NewReader(data)); !errors.Is(err, ErrInvalidMedia) {
+		t.Fatalf("error = %v, want ErrInvalidMedia", err)
+	}
+}
+
+func TestMp3XingWithoutByteCount(t *testing.T) {
+	data, err := os.ReadFile("samples/sample_vbr.mp3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := bytes.Index(data[45:], []byte("Info"))
+	if idx < 0 {
+		t.Fatal("Info header not found")
+	}
+	idx += 45
+	binary.BigEndian.PutUint32(data[idx+4:idx+8], 0x1) // frame count only
+	// The bytes field remains in the payload but is no longer announced.
+
+	d, err := Mp3(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(d-3.030204) > delta {
+		t.Fatalf("duration = %v, want 3.030204", d)
+	}
+}

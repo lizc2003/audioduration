@@ -2,7 +2,6 @@ package audioduration
 
 import (
 	"encoding/binary"
-	"errors"
 	"io"
 )
 
@@ -30,65 +29,67 @@ type fmtChunk struct {
 	// reserved       uint32
 }
 
+func readDSD(r io.ReadSeeker, b []byte) error {
+	if _, err := io.ReadFull(r, b); err != nil {
+		return invalidMedia("dsd: truncated file")
+	}
+	return nil
+}
+
 // DSD Calculate dsd files duration.
 func DSD(r io.ReadSeeker) (float64, error) {
-	var duration float64 = 0
-	var err error
 	var dc dsdChunk
 	var fc fmtChunk
 	buf4 := make([]byte, 4)
 	buf8 := make([]byte, 8)
-	_, err = io.ReadFull(r, buf4)
-	if err != nil {
+
+	if err := readDSD(r, buf4); err != nil {
 		return 0, err
 	}
 	dc.header = string(buf4)
 	if dc.header != "DSD " {
-		return 0, errors.New("not valid dsd file")
+		return 0, invalidMedia("dsd: not a valid DSF file")
 	}
-	_, err = io.ReadFull(r, buf8)
-	if err != nil {
+	if err := readDSD(r, buf8); err != nil {
 		return 0, err
 	}
 	dc.chunkSize = binary.LittleEndian.Uint64(buf8)
 	if dc.chunkSize < 12 {
-		return 0, errors.New("invalid DSD chunk size")
+		return 0, invalidMedia("dsd: invalid chunk size")
 	}
 	if _, err := r.Seek(int64(dc.chunkSize-12), io.SeekCurrent); err != nil {
 		return 0, err
 	}
-	_, err = io.ReadFull(r, buf4)
-	if err != nil {
+
+	if err := readDSD(r, buf4); err != nil {
 		return 0, err
 	}
 	fc.header = string(buf4)
 	if fc.header != "fmt " {
-		return 0, errors.New("not valid dsd file")
+		return 0, invalidMedia("dsd: not a valid DSF file")
 	}
-	_, err = io.ReadFull(r, buf8)
-	if err != nil {
+	if err := readDSD(r, buf8); err != nil {
 		return 0, err
 	}
 	for i := 0; i < 4; i++ {
-		_, err = io.ReadFull(r, buf4)
-		if err != nil {
+		if err := readDSD(r, buf4); err != nil {
 			return 0, err
 		}
 	}
-	_, err = io.ReadFull(r, buf4)
-	if err != nil {
+	if err := readDSD(r, buf4); err != nil {
 		return 0, err
 	}
 	fc.sampleFreq = binary.LittleEndian.Uint32(buf4)
-	_, err = io.ReadFull(r, buf4)
-	if err != nil {
+	if err := readDSD(r, buf4); err != nil {
 		return 0, err
 	}
-	_, err = io.ReadFull(r, buf8)
-	if err != nil {
+	if err := readDSD(r, buf8); err != nil {
 		return 0, err
 	}
 	fc.sampleCount = binary.LittleEndian.Uint64(buf8)
-	duration = float64(fc.sampleCount) / float64(fc.sampleFreq)
-	return duration, nil
+	if fc.sampleFreq == 0 {
+		return 0, invalidMedia("dsd: zero sample frequency")
+	}
+	duration := float64(fc.sampleCount) / float64(fc.sampleFreq)
+	return checked(duration, nil)
 }

@@ -1,8 +1,6 @@
 package audioduration
 
 import (
-	"encoding/binary"
-	"errors"
 	"io"
 )
 
@@ -10,42 +8,48 @@ import (
 
 // FLAC Calculate flac files duration.
 func FLAC(r io.ReadSeeker) (float64, error) {
-	buf := make([]byte, 4)
-	_, err := io.ReadFull(r, buf)
-	if err != nil {
-		return 0, err
+	var magic [4]byte
+	if _, err := io.ReadFull(r, magic[:]); err != nil {
+		return 0, invalidMedia("flac: truncated header")
 	}
-	hdr := string(buf)
-	if hdr != "fLaC" {
-		return 0, errors.New("expected 'fLaC' at file start")
+	if string(magic[:]) != "fLaC" {
+		return 0, invalidMedia("flac: expected 'fLaC' at file start")
 	}
-	var duration float64 = 0
-	for {
-		_, err = io.ReadFull(r, buf)
-		if err != nil {
-			break
-		}
-		blockType := buf[0] & 0x7f
-		var blockSize uint32 = binary.BigEndian.Uint32(buf) & 0x00FFFFFF
-		if blockType == 0 { // Metadata block type is Streaminfo
-			// Streaminfo block must be at least 18 bytes
-			if blockSize < 18 {
-				return 0, errors.New("invalid FLAC streaminfo block size")
-			}
-			streamInfoBuf := make([]byte, blockSize)
-			_, err = io.ReadFull(r, streamInfoBuf)
-			if err != nil {
-				break
-			}
-			sampleRate := binary.BigEndian.Uint32(
-				append([]byte{0}, streamInfoBuf[10:13]...)) >> 4
-			totalSamples := binary.BigEndian.Uint64(
-				append([]byte{0, 0, 0}, streamInfoBuf[13:18]...)) & 0x7ffffffff
-			duration = float64(totalSamples) / float64(sampleRate)
-			break
-		} else {
-			return 0, errors.New("unexpected block type")
+
+	var blockHeader [4]byte
+	if _, err := io.ReadFull(r, blockHeader[:]); err != nil {
+		return 0, invalidMedia("flac: missing STREAMINFO block")
+	}
+	blockType := blockHeader[0] & 0x7f
+	// The low three bytes hold the metadata block length.
+	blockSize := uint32(blockHeader[1])<<16 | uint32(blockHeader[2])<<8 | uint32(blockHeader[3])
+	if blockType != 0 {
+		return 0, invalidMedia("flac: first metadata block is not STREAMINFO")
+	}
+	if blockSize < 34 {
+		return 0, invalidMedia("flac: STREAMINFO block is too short")
+	}
+
+	// STREAMINFO is fixed at 34 bytes; never allocate the declared block size.
+	var si [34]byte
+	if _, err := io.ReadFull(r, si[:]); err != nil {
+		return 0, invalidMedia("flac: truncated STREAMINFO block")
+	}
+	if blockSize > 34 {
+		if _, err := r.Seek(int64(blockSize-34), io.SeekCurrent); err != nil {
+			return 0, err
 		}
 	}
-	return duration, err
+
+	sampleRate := uint32(si[10])<<12 | uint32(si[11])<<4 | uint32(si[12])>>4
+	totalSamples := (uint64(si[13])<<32 |
+		uint64(si[14])<<24 |
+		uint64(si[15])<<16 |
+		uint64(si[16])<<8 |
+		uint64(si[17])) & 0xFFFFFFFFF
+	if sampleRate == 0 || totalSamples == 0 {
+		return 0, invalidMedia("flac: invalid sample rate or total samples")
+	}
+
+	return checked(float64(totalSamples)/float64(sampleRate), nil)
 }

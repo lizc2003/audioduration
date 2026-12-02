@@ -2,7 +2,6 @@ package audioduration
 
 import (
 	"encoding/binary"
-	"errors"
 	"io"
 )
 
@@ -10,137 +9,108 @@ import (
 // It parses RIFF/WAVE with fmt and data chunks. PCM and non-PCM
 // with block alignment are supported via byteRate/blockAlign.
 func Wav(r io.ReadSeeker) (float64, error) {
-	buf4 := make([]byte, 4)
-	buf2 := make([]byte, 2)
-
-	// RIFF header
-	_, err := io.ReadFull(r, buf4)
+	fileSize, err := r.Seek(0, io.SeekEnd)
 	if err != nil {
 		return 0, err
 	}
-	if string(buf4) != "RIFF" {
-		return 0, errors.New("not RIFF")
-	}
-	// skip RIFF size (4 bytes)
-	_, err = io.ReadFull(r, buf4)
-	if err != nil {
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return 0, err
 	}
-	// WAVE
-	_, err = io.ReadFull(r, buf4)
-	if err != nil {
-		return 0, err
+
+	var head [12]byte
+	if _, err := io.ReadFull(r, head[:]); err != nil {
+		return 0, invalidMedia("wav: truncated header")
 	}
-	if string(buf4) != "WAVE" {
-		return 0, errors.New("not WAVE")
+	// RF64 uses the same layout but 64-bit sizes in a ds64 chunk. Guessing at
+	// those sizes would break the fail-closed contract, so reject it.
+	if string(head[0:4]) == "RF64" {
+		return 0, unsupportedFormat("wav: RF64 is not supported")
+	}
+	if string(head[0:4]) != "RIFF" {
+		return 0, invalidMedia("wav: missing RIFF signature")
+	}
+	if string(head[8:12]) != "WAVE" {
+		return 0, invalidMedia("wav: missing WAVE signature")
 	}
 
-	//var sampleRate uint32 = 0
-	//var blockAlign uint16 = 0
-	var bytesPerSec uint32 = 0
-	var dataSize uint32 = 0
+	var bytesPerSec uint32
+	var blockAlign uint16
+	var dataSize uint32
+	var dataStart int64
+	haveFmt := false
+	haveData := false
 
-	// iterate chunks
-loop:
-	for {
-		// chunk id
-		_, err = io.ReadFull(r, buf4)
-		if err != nil {
-			if err == io.EOF {
-				break
+	for cur := int64(12); cur+8 <= fileSize; {
+		if _, err := r.Seek(cur, io.SeekStart); err != nil {
+			return 0, err
+		}
+		var chunk [8]byte
+		if _, err := io.ReadFull(r, chunk[:]); err != nil {
+			return 0, invalidMedia("wav: truncated chunk header")
+		}
+		chunkID := string(chunk[0:4])
+		chunkSize := binary.LittleEndian.Uint32(chunk[4:8])
+		payloadStart := cur + 8
+
+		if chunkID == "data" && chunkSize == 0xFFFFFFFF {
+			return 0, unsupportedFormat("wav: RF64 data chunk is not supported")
+		}
+		if int64(chunkSize) > fileSize-payloadStart {
+			if chunkID == "data" {
+				return 0, inconsistentDuration("wav: data chunk size exceeds file length")
 			}
-			return 0, err
+			return 0, invalidMedia("wav: chunk %q exceeds file length", chunkID)
 		}
-		chunkID := string(buf4)
-		// chunk size
-		_, err = io.ReadFull(r, buf4)
-		if err != nil {
-			return 0, err
-		}
-		chunkSize := binary.LittleEndian.Uint32(buf4)
 
 		switch chunkID {
 		case "fmt ":
-			// audioFormat (2), numChannels (2), sampleRate (4), bytesPerSec (4), blockAlign (2), bitsPerSample (2), optional extra params
-			_, err = io.ReadFull(r, buf2)
-			if err != nil {
-				return 0, err
+			if chunkSize < 16 {
+				return 0, invalidMedia("wav: fmt chunk is too short")
 			}
-			// audioFormat := binary.LittleEndian.Uint16(buf2)
-			_, err = io.ReadFull(r, buf2) // numChannels
-			if err != nil {
-				return 0, err
+			var format [16]byte
+			if _, err := io.ReadFull(r, format[:]); err != nil {
+				return 0, invalidMedia("wav: truncated fmt chunk")
 			}
-			_, err = io.ReadFull(r, buf4) // sampleRate
-			if err != nil {
-				return 0, err
+			bytesPerSec = binary.LittleEndian.Uint32(format[8:12])
+			blockAlign = binary.LittleEndian.Uint16(format[12:14])
+			if bytesPerSec == 0 || blockAlign == 0 {
+				return 0, invalidMedia("wav: invalid byte rate or block alignment")
 			}
-			// sampleRate = binary.LittleEndian.Uint32(buf4)
-			_, err = io.ReadFull(r, buf4) // byteRate
-			if err != nil {
-				return 0, err
-			}
-			bytesPerSec = binary.LittleEndian.Uint32(buf4)
-			_, err = io.ReadFull(r, buf2) // blockAlign
-			if err != nil {
-				return 0, err
-			}
-			// blockAlign = binary.LittleEndian.Uint16(buf2)
-			// bitsPerSample
-			_, err = io.ReadFull(r, buf2)
-			if err != nil {
-				return 0, err
-			}
-			// Skip any remaining bytes in fmt chunk
-			fmtRead := uint32(2 + 2 + 4 + 4 + 2 + 2)
-			if chunkSize > fmtRead {
-				_, err = r.Seek(int64(chunkSize-fmtRead), io.SeekCurrent)
-				if err != nil {
-					return 0, err
-				}
-			}
-			if dataSize != 0 {
-				break loop
-			}
+			haveFmt = true
 		case "data":
+			if chunkSize == 0 {
+				return 0, invalidMedia("wav: empty data chunk")
+			}
 			dataSize = chunkSize
-			if bytesPerSec != 0 {
-				break loop
-			}
-			// Skip actual data
-			if chunkSize > 0 {
-				_, err = r.Seek(int64(chunkSize), io.SeekCurrent)
-				if err != nil {
-					return 0, err
-				}
-			}
-		default:
-			// skip unknown chunk
-			// chunks are word aligned; sizes include data only
-			if chunkSize > 0 {
-				// Some chunks can be huge; use Seek
-				_, err = r.Seek(int64(chunkSize), io.SeekCurrent)
-				if err != nil {
-					return 0, err
-				}
-			}
+			dataStart = payloadStart
+			haveData = true
 		}
 
-		// Handle padding byte if chunk size is odd (RIFF word alignment)
+		next := payloadStart + int64(chunkSize)
 		if chunkSize%2 == 1 {
-			_, err = io.ReadFull(r, buf4[:1])
-			if err != nil {
-				return 0, err
-			}
+			next++
+		}
+		if next > fileSize {
+			return 0, invalidMedia("wav: chunk padding exceeds file length")
+		}
+		cur = next
+		if haveFmt && haveData {
+			break
 		}
 	}
 
-	if bytesPerSec == 0 {
-		return 0, errors.New("missing fmt chunk")
+	if !haveFmt {
+		return 0, invalidMedia("wav: missing fmt chunk")
 	}
-	if dataSize == 0 {
-		return 0, errors.New("missing data chunk")
+	if !haveData {
+		return 0, invalidMedia("wav: missing data chunk")
+	}
+	if int64(dataSize) > fileSize-dataStart {
+		return 0, inconsistentDuration("wav: data chunk size exceeds file length")
+	}
+	if dataSize%uint32(blockAlign) != 0 {
+		return 0, invalidMedia("wav: data size is not aligned to block alignment")
 	}
 
-	return float64(dataSize) / float64(bytesPerSec), nil
+	return checked(float64(dataSize)/float64(bytesPerSec), nil)
 }

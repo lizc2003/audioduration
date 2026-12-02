@@ -1,8 +1,10 @@
 package audioduration
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"math"
 )
 
 // File Type Constant
@@ -17,13 +19,47 @@ const (
 	TypeWebM int = 7
 )
 
+// Sentinel errors returned by the parsers. They are always wrapped with %w,
+// so callers can use errors.Is to classify a failure.
+var (
+	ErrUnsupportedFormat    = errors.New("audioduration: unsupported format")
+	ErrInvalidMedia         = errors.New("audioduration: invalid media")
+	ErrInconsistentDuration = errors.New("audioduration: declared duration inconsistent with media")
+)
+
+func invalidMedia(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{ErrInvalidMedia}, args...)...)
+}
+
+func unsupportedFormat(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{ErrUnsupportedFormat}, args...)...)
+}
+
+func inconsistentDuration(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{ErrInconsistentDuration}, args...)...)
+}
+
+// checked enforces the package contract that a successful parse always
+// returns a finite, strictly positive duration.
+func checked(d float64, err error) (float64, error) {
+	if err != nil {
+		return 0, err
+	}
+	if !(d > 0) || math.IsNaN(d) || math.IsInf(d, 0) {
+		return 0, fmt.Errorf("%w: invalid duration %v", ErrInvalidMedia, d)
+	}
+	return d, nil
+}
+
 // Duration Get duration of specific music file type.
 func Duration(file io.ReadSeeker, filetype int) (float64, error) {
-	var d float64
-	var err error
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return 0, err
 	}
+	defer file.Seek(0, io.SeekStart)
+
+	var d float64
+	var err error
 	switch filetype {
 	case TypeFlac:
 		d, err = FLAC(file)
@@ -42,8 +78,7 @@ func Duration(file io.ReadSeeker, filetype int) (float64, error) {
 	case TypeWebM:
 		d, err = WebM(file)
 	default:
-		err = fmt.Errorf("unsupported type: %d", filetype)
+		err = fmt.Errorf("%w: type %d", ErrUnsupportedFormat, filetype)
 	}
-	file.Seek(0, io.SeekStart)
-	return d, err
+	return checked(d, err)
 }

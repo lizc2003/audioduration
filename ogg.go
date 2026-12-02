@@ -6,26 +6,12 @@ import (
 	"io"
 )
 
-// oggPageHead The struct for ogg page header
+// Ogg page header constants.
 // https://xiph.org/ogg/doc/framing.html#page_header
-type oggPageHead struct {
-	pattern     string
-	version     uint8
-	headerType  uint8
-	granulePos  uint64
-	bitstreamSN uint32
-	pageSeqNum  uint32
-	checksum    uint32
-	pageSegs    uint8
-	segTable    []uint8
-}
-
-func (oph oggPageHead) IsLastPage() bool {
-	if oph.headerType>>2 == 1 {
-		return true
-	}
-	return false
-}
+const (
+	oggPageHeaderSize = 27
+	opusGranuleRate   = 48000
+)
 
 const identHdr = "\x01vorbis"
 
@@ -73,79 +59,137 @@ func parseIdentHdr(r io.ReadSeeker) (vorbisIdentHdr, error) {
 	return vih, nil
 }
 
-// getOggBitrate Get bitrate of OGG file. Reserved.
-func getOggBitrate(vih vorbisIdentHdr) int32 {
-	var bitrate int32
-	if vih.bitrateMax == 0 && vih.bitrateMin == 0 && vih.bitrateNom != 0 {
-		bitrate = vih.bitrateNom
-	}
-	if vih.bitrateMax == vih.bitrateMin && vih.bitrateMin == vih.bitrateNom {
-		bitrate = vih.bitrateNom
-	}
-	if vih.bitrateNom == 0 {
-		bitrate = (vih.bitrateMax + vih.bitrateMin) / 2
-	}
-	return bitrate
-}
+type oggCodec uint8
+
+const (
+	oggCodecUnknown oggCodec = iota
+	oggCodecVorbis
+	oggCodecOpus
+)
+
+const opusHeadMagic = "OpusHead"
 
 // Ogg Calculate ogg files duration.
 func Ogg(r io.ReadSeeker) (float64, error) {
-	var err error
-	var oggPH oggPageHead
-	var vih vorbisIdentHdr
-	var samples uint64
-	var duration float64
-	seg := make([]byte, 7)
-Mainloop:
-	for {
-		headBuf := make([]byte, 27)
-		_, err = io.ReadFull(r, headBuf)
-		if err != nil {
-			break
-		}
-		if string(headBuf[0:4]) != "OggS" {
-			continue
-		}
-		oggPH.pattern = "OggS"
-		oggPH.version = headBuf[4]
-		oggPH.headerType = headBuf[5]
-		oggPH.granulePos = binary.LittleEndian.Uint64(headBuf[6:14])
-		oggPH.bitstreamSN = binary.LittleEndian.Uint32(headBuf[14:18])
-		oggPH.pageSeqNum = binary.LittleEndian.Uint32(headBuf[18:22])
-		oggPH.checksum = binary.LittleEndian.Uint32(headBuf[22:26])
-		oggPH.pageSegs = headBuf[26]
-		oggPH.segTable = []uint8{}
-		var dataSegSize int64 = 0
-		for i := uint8(0); i < oggPH.pageSegs; i++ {
-			segTableItem := make([]byte, 1)
-			_, err = io.ReadFull(r, segTableItem)
-			if err != nil {
-				break Mainloop
-			}
-			oggPH.segTable = append(oggPH.segTable, segTableItem[0])
-			dataSegSize += int64(segTableItem[0])
-		}
-		if oggPH.IsLastPage() {
-			samples = oggPH.granulePos
-		}
-		_, err = io.ReadFull(r, seg)
-		if err != nil {
-			break
-		}
-		if string(seg) == identHdr {
-			vih, err = parseIdentHdr(r)
-		}
-		if _, err = r.Seek(-7, io.SeekCurrent); err != nil {
-			break
-		}
-		if _, err = r.Seek(dataSegSize, io.SeekCurrent); err != nil {
-			break
-		}
-	}
-	if err != io.EOF {
+	fileSize, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
 		return 0, err
 	}
-	samplerate := vih.audioSampleRate
-	duration = float64(samples) / float64(samplerate)
-	return duration, nil
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+	if fileSize < oggPageHeaderSize {
+		return 0, invalidMedia("ogg: file shorter than a page header")
+	}
+
+	var codec oggCodec
+	var vorbisRate uint32
+	var opusPreSkip uint16
+	var lastGranule uint64
+	sawEOS := false
+
+	for pos := int64(0); pos < fileSize; {
+		if fileSize-pos < oggPageHeaderSize {
+			return 0, invalidMedia("ogg: truncated page header")
+		}
+		if _, err := r.Seek(pos, io.SeekStart); err != nil {
+			return 0, err
+		}
+		var head [oggPageHeaderSize]byte
+		if _, err := io.ReadFull(r, head[:]); err != nil {
+			return 0, invalidMedia("ogg: truncated page header")
+		}
+		if string(head[0:4]) != "OggS" {
+			return 0, invalidMedia("ogg: missing OggS capture pattern")
+		}
+		headerType := head[5]
+		granulePos := binary.LittleEndian.Uint64(head[6:14])
+		pageSegs := int(head[26])
+
+		tableEnd := pos + int64(oggPageHeaderSize+pageSegs)
+		if tableEnd > fileSize {
+			return 0, invalidMedia("ogg: truncated segment table")
+		}
+		segTable := make([]byte, pageSegs)
+		if _, err := io.ReadFull(r, segTable); err != nil {
+			return 0, invalidMedia("ogg: truncated segment table")
+		}
+		var dataSize int64
+		for _, seg := range segTable {
+			dataSize += int64(seg)
+		}
+		dataStart := tableEnd
+		pageEnd := dataStart + dataSize
+		if pageEnd > fileSize {
+			return 0, invalidMedia("ogg: page extends past end of file")
+		}
+
+		if headerType&0x04 != 0 {
+			lastGranule = granulePos
+			sawEOS = true
+		}
+
+		if codec == oggCodecUnknown && dataSize > 0 {
+			magicLen := dataSize
+			if magicLen > int64(len(opusHeadMagic)) {
+				magicLen = int64(len(opusHeadMagic))
+			}
+			magic := make([]byte, magicLen)
+			if _, err := r.Seek(dataStart, io.SeekStart); err != nil {
+				return 0, err
+			}
+			if _, err := io.ReadFull(r, magic); err != nil {
+				return 0, invalidMedia("ogg: truncated codec header")
+			}
+
+			switch {
+			case dataSize >= int64(len(identHdr)) && string(magic[:len(identHdr)]) == identHdr:
+				if dataSize < int64(len(identHdr)+23) {
+					return 0, invalidMedia("ogg: truncated vorbis identification header")
+				}
+				if _, err := r.Seek(dataStart+int64(len(identHdr)), io.SeekStart); err != nil {
+					return 0, err
+				}
+				vih, err := parseIdentHdr(r)
+				if err != nil {
+					return 0, invalidMedia("ogg: invalid vorbis identification header")
+				}
+				if vih.audioSampleRate == 0 {
+					return 0, invalidMedia("ogg: zero vorbis sample rate")
+				}
+				vorbisRate = vih.audioSampleRate
+				codec = oggCodecVorbis
+			case dataSize >= int64(len(opusHeadMagic)) && string(magic[:len(opusHeadMagic)]) == opusHeadMagic:
+				if dataSize < 16 {
+					return 0, invalidMedia("ogg: truncated opus head")
+				}
+				var rest [8]byte
+				if _, err := io.ReadFull(r, rest[:]); err != nil {
+					return 0, invalidMedia("ogg: truncated opus head")
+				}
+				// version(1), channels(1), preSkip(uint16 LE), inputSampleRate(uint32 LE)
+				opusPreSkip = binary.LittleEndian.Uint16(rest[2:4])
+				codec = oggCodecOpus
+			default:
+				return 0, unsupportedFormat("ogg: unsupported codec")
+			}
+		}
+
+		pos = pageEnd
+	}
+
+	if !sawEOS {
+		return 0, invalidMedia("ogg: missing end-of-stream page")
+	}
+	switch codec {
+	case oggCodecVorbis:
+		return checked(float64(lastGranule)/float64(vorbisRate), nil)
+	case oggCodecOpus:
+		if lastGranule <= uint64(opusPreSkip) {
+			return 0, invalidMedia("ogg: opus granule position not after pre-skip")
+		}
+		return checked(float64(lastGranule-uint64(opusPreSkip))/float64(opusGranuleRate), nil)
+	default:
+		return 0, unsupportedFormat("ogg: no supported codec found")
+	}
 }

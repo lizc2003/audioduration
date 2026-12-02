@@ -2,7 +2,6 @@ package audioduration
 
 import (
 	"encoding/binary"
-	"errors"
 	"io"
 )
 
@@ -191,13 +190,15 @@ type VBRI struct {
 type Xing struct {
 	flags      uint32
 	totalFrame uint32
+	totalBytes uint32
 }
 
 // parseVBRI Extract total frames in VBRI header.
 // https://www.codeproject.com/Articles/8295/MPEG-Audio-Frame-Header#VBRIHeader
 func parseVBRI(r io.ReadSeeker) (VBRI, error) {
 	var vbri VBRI
-	if _, err := r.Seek(10, io.SeekCurrent); err != nil {
+	// ID(4) is already consumed: version(2) + delay(2) + quality(2)
+	if _, err := r.Seek(6, io.SeekCurrent); err != nil {
 		return vbri, err
 	}
 	buf4 := make([]byte, 4)
@@ -221,13 +222,18 @@ func parseXing(r io.ReadSeeker) (Xing, error) {
 		return xing, err
 	}
 	xing.flags = binary.BigEndian.Uint32(buf4)
-	if (xing.flags & 0x1) == 0 {
-		return xing, errors.New("no frame info in Xing header")
+	if xing.flags&0x1 != 0 {
+		if _, err := io.ReadFull(r, buf4); err != nil {
+			return xing, err
+		}
+		xing.totalFrame = binary.BigEndian.Uint32(buf4)
 	}
-	if _, err := io.ReadFull(r, buf4); err != nil {
-		return xing, err
+	if xing.flags&0x2 != 0 {
+		if _, err := io.ReadFull(r, buf4); err != nil {
+			return xing, err
+		}
+		xing.totalBytes = binary.BigEndian.Uint32(buf4)
 	}
-	xing.totalFrame = binary.BigEndian.Uint32(buf4)
 	return xing, nil
 }
 
@@ -251,135 +257,250 @@ func parseID3v2Length(headbuf []byte) (offset int64) {
 	return
 }
 
+type mp3FrameHeader struct {
+	mpegVer         uint8
+	layer           uint8
+	protection      uint8
+	bitRateIndex    uint8
+	bitRate         int
+	sampleRateIndex uint8
+	sampleRate      int
+	padding         uint8
+	mode            uint8
+	samplesPerFrame int
+	frameLen        int
+}
+
+// parseMP3FrameHeader validates a four-byte MPEG audio frame header.
+func parseMP3FrameHeader(b []byte) (mp3FrameHeader, bool) {
+	var h mp3FrameHeader
+	if len(b) < 4 || b[0] != 0xFF || b[1]&0xE0 != 0xE0 {
+		return h, false
+	}
+	h.mpegVer = (b[1] >> 3) & 0x03
+	h.layer = (b[1] >> 1) & 0x03
+	h.protection = b[1] & 0x01
+	if h.mpegVer == 0x01 || h.layer == 0x00 {
+		return h, false
+	}
+	h.bitRateIndex = b[2] >> 4
+	h.sampleRateIndex = (b[2] >> 2) & 0x03
+	h.padding = (b[2] >> 1) & 0x01
+	h.mode = b[3] >> 6
+	if h.bitRateIndex == 0 || h.bitRateIndex == 15 || h.sampleRateIndex == 3 {
+		return h, false
+	}
+	h.bitRate = getBitRate(h.mpegVer, h.layer, h.bitRateIndex)
+	h.sampleRate = getSampleRate(h.mpegVer, h.sampleRateIndex)
+	h.samplesPerFrame = getSamplesPerFrame(h.mpegVer, h.layer)
+	h.frameLen = frameLength(h.layer, h.padding, h.samplesPerFrame, h.bitRate, h.sampleRate)
+	if h.bitRate <= 0 || h.sampleRate <= 0 || h.samplesPerFrame <= 0 || h.frameLen < 4 {
+		return h, false
+	}
+	return h, true
+}
+
+// findMP3Frame scans [start, end) in bounded chunks for the first valid frame.
+func findMP3Frame(r io.ReadSeeker, start, end int64) (int64, mp3FrameHeader, error) {
+	if start >= end {
+		return 0, mp3FrameHeader{}, invalidMedia("mp3: no audio data")
+	}
+	if _, err := r.Seek(start, io.SeekStart); err != nil {
+		return 0, mp3FrameHeader{}, err
+	}
+
+	const chunkSize = 64*1024 - 3
+	buf := make([]byte, 64*1024)
+	var carry [3]byte
+	carryN := 0
+	pos := start
+
+	for pos < end {
+		n := int64(chunkSize)
+		if end-pos < n {
+			n = end - pos
+		}
+		if _, err := io.ReadFull(r, buf[carryN:carryN+int(n)]); err != nil {
+			return 0, mp3FrameHeader{}, invalidMedia("mp3: truncated frame scan")
+		}
+		data := buf[:carryN+int(n)]
+		base := pos - int64(carryN)
+		for i := 0; i+4 <= len(data); i++ {
+			if data[i] != 0xFF {
+				continue
+			}
+			if h, ok := parseMP3FrameHeader(data[i : i+4]); ok {
+				return base + int64(i), h, nil
+			}
+		}
+
+		keep := len(data)
+		if keep > 3 {
+			keep = 3
+		}
+		copy(carry[:], data[len(data)-keep:])
+		carryN = keep
+		pos += n
+	}
+	return 0, mp3FrameHeader{}, invalidMedia("mp3: no valid frame found")
+}
+
 // Mp3 Calculate mp3 files duration.
 func Mp3(r io.ReadSeeker) (float64, error) {
-	buf := make([]byte, 1)
-	id3v2headbuf := make([]byte, 10)
-	var err error
-	preHead := false
-	var firstFrameStartPos uint32
-	var duration float64
-
-	// Jump over the ID3v2 tags before really deal with audio data.
-	_, err = io.ReadFull(r, id3v2headbuf)
+	fileSize, err := r.Seek(0, io.SeekEnd)
 	if err != nil {
 		return 0, err
 	}
-	if string(id3v2headbuf[0:3]) == "ID3" {
-		id3v2offset := parseID3v2Length(id3v2headbuf)
-		if _, err := r.Seek(id3v2offset, io.SeekCurrent); err != nil {
-			return 0, err
-		}
-		firstFrameStartPos = uint32(len(id3v2headbuf)) + uint32(id3v2offset)
-	} else {
-		// no ID3v2 head
-		if _, err := r.Seek(0, io.SeekStart); err != nil {
-			return 0, err
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+
+	audioStart := int64(0)
+	var id3 [10]byte
+	n, err := io.ReadFull(r, id3[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return 0, err
+	}
+	if n == len(id3) && string(id3[0:3]) == "ID3" {
+		audioStart = 10 + parseID3v2Length(id3[:])
+		if audioStart > fileSize {
+			return 0, invalidMedia("mp3: ID3v2 tag exceeds file length")
 		}
 	}
-	// Use loop to find pattern 1111 1111 111? ????
-	for {
-		_, err = io.ReadFull(r, buf)
-		if err != nil {
+
+	// An ID3v1 tag is a fixed 128-byte block at the end of the file.
+	audioEnd := fileSize
+	if fileSize >= 128 {
+		if _, err := r.Seek(fileSize-128, io.SeekStart); err != nil {
 			return 0, err
 		}
-		if preHead && (buf[0]>>5) == 0b111 {
-			firstFrameStartPos--
-			break
+		var tag [3]byte
+		if _, err := io.ReadFull(r, tag[:]); err != nil {
+			return 0, invalidMedia("mp3: truncated ID3v1 tag")
+		}
+		if string(tag[:]) == "TAG" {
+			audioEnd = fileSize - 128
+		}
+	}
+	if audioEnd <= audioStart {
+		return 0, invalidMedia("mp3: no audio data")
+	}
+
+	firstPos, hdr, err := findMP3Frame(r, audioStart, audioEnd)
+	if err != nil {
+		return 0, err
+	}
+	if int64(hdr.frameLen) > audioEnd-firstPos {
+		return 0, invalidMedia("mp3: first frame exceeds file length")
+	}
+
+	// Xing/Info/VBRI metadata lives after the frame header, CRC and side info.
+	metaPos := firstPos + 4
+	if hdr.protection == 0 {
+		metaPos += 2
+	}
+	if hdr.layer == layerIII {
+		metaPos += getSideInfoLen(hdr.mpegVer, hdr.mode)
+	}
+
+	var totalFrame uint64
+	var declaredBytes uint64
+	haveMeta := false
+	if metaPos+4 <= audioEnd {
+		if _, err := r.Seek(metaPos, io.SeekStart); err != nil {
+			return 0, err
+		}
+		var magic [4]byte
+		if _, err := io.ReadFull(r, magic[:]); err != nil {
+			return 0, invalidMedia("mp3: truncated frame metadata")
+		}
+		switch string(magic[:]) {
+		case "VBRI":
+			v, err := parseVBRI(r)
+			if err != nil {
+				return 0, invalidMedia("mp3: invalid VBRI header")
+			}
+			totalFrame = uint64(v.totalFrame)
+			declaredBytes = uint64(v.totalSize)
+			haveMeta = true
+		case "Xing", "Info":
+			x, err := parseXing(r)
+			if err != nil {
+				return 0, invalidMedia("mp3: invalid Xing header")
+			}
+			totalFrame = uint64(x.totalFrame)
+			declaredBytes = uint64(x.totalBytes)
+			haveMeta = true
+		}
+	}
+
+	audioBytes := uint64(audioEnd - audioStart)
+	if haveMeta {
+		if totalFrame == 0 {
+			return 0, invalidMedia("mp3: Xing/VBRI frame count is zero")
+		}
+		declared := declaredBytes
+		refFrameLen := hdr.frameLen
+		if declared == 0 {
+			// The first frame often carries only Xing/VBRI metadata and is
+			// shorter than the audio frames. Prefer the next frame's length.
+			if nextPos := firstPos + int64(hdr.frameLen); nextPos+4 <= audioEnd {
+				if _, err := r.Seek(nextPos, io.SeekStart); err == nil {
+					var b [4]byte
+					if _, err := io.ReadFull(r, b[:]); err == nil {
+						if next, ok := parseMP3FrameHeader(b[:]); ok {
+							refFrameLen = next.frameLen
+						}
+					}
+				}
+			}
+			declared = totalFrame * uint64(refFrameLen)
+		}
+		tolerance := uint64(2 * refFrameLen)
+		if pct := audioBytes / 50; pct > tolerance {
+			tolerance = pct
+		}
+		var diff uint64
+		if declared > audioBytes {
+			diff = declared - audioBytes
 		} else {
-			preHead = false
+			diff = audioBytes - declared
 		}
-		if buf[0] == 0xFF {
-			preHead = true
+		if diff > tolerance {
+			return 0, inconsistentDuration("mp3: header declares %d bytes, file has %d", declared, audioBytes)
 		}
-		firstFrameStartPos++
+		return checked(float64(totalFrame)*float64(hdr.samplesPerFrame)/float64(hdr.sampleRate), nil)
 	}
 
-	// 1111 1111, 111B BCCD, EEEE FFGH, IIJJ KLMM
-	//                     ^
-	//             buf[0]  |
-	//                     fp
-	//
-	mpegVer := (buf[0] >> 3) & 0b00011
-	layer := (buf[0] & 0b00000110) >> 1
-	protection := (buf[0] & 0x1)
-
-	_, err = io.ReadFull(r, buf)
-	if err != nil {
-		return 0, err
-	}
-	// 1111 1111, 111B BCCD, EEEE FFGH, IIJJ KLMM
-	//                                ^
-	//                        buf[0]  |
-	//                                fp
-	bitRateIndex := buf[0] >> 4
-	bitRate := getBitRate(mpegVer, layer, bitRateIndex)
-	if bitRate == 0 {
-		return 0, errors.New("invalid bit rate")
-	}
-	sampleFreqIndex := (buf[0] >> 2) & 0b000011
-	sampleRate := getSampleRate(mpegVer, sampleFreqIndex)
-	if sampleRate == 0 {
-		return 0, errors.New("invalid sample rate")
-	}
-	padding := (buf[0] >> 1) & 0b0000001
-	samplesPerFrame := getSamplesPerFrame(mpegVer, layer)
-	frameLen := frameLength(layer, padding, samplesPerFrame, bitRate, sampleRate)
-	if frameLen == 0 {
-		return 0, errors.New("invalid frame length")
-	}
-
-	_, err = io.ReadFull(r, buf)
-	if err != nil {
-		return 0, err
-	}
-	// 1111 1111, 111B BCCD, EEEE FFGH, IIJJ KLMM
-	//                                           ^
-	//                                   buf[0]  |
-	//                                           fp
-	mode := buf[0] >> 6
-
-	// Jump 16-bit CRC after the 4 bytes MPEG header, if has
-	if protection == 0 {
-		if _, err := r.Seek(2, io.SeekCurrent); err != nil {
-			return 0, err
+	// Without a Xing/VBRI index, only constant-bitrate streams are safe to
+	// measure: a mid-stream bitrate change means the frame count is unknown.
+	count := uint64(0)
+	frameLen := hdr.frameLen
+	for pos := firstPos; pos < audioEnd; count++ {
+		if pos != firstPos {
+			if _, err := r.Seek(pos, io.SeekStart); err != nil {
+				return 0, err
+			}
+			var b [4]byte
+			if _, err := io.ReadFull(r, b[:]); err != nil {
+				return 0, invalidMedia("mp3: truncated frame header")
+			}
+			h, ok := parseMP3FrameHeader(b[:])
+			if !ok {
+				return 0, invalidMedia("mp3: invalid frame header")
+			}
+			if h.bitRate != hdr.bitRate || h.layer != hdr.layer || h.sampleRate != hdr.sampleRate {
+				return 0, unsupportedFormat("mp3: variable bitrate without Xing/VBRI header")
+			}
+			frameLen = h.frameLen
 		}
-	}
-	// Jump side info bytes
-	if layer == layerIII {
-		if _, err := r.Seek(getSideInfoLen(mpegVer, mode), io.SeekCurrent); err != nil {
-			return 0, err
+		if int64(frameLen) > audioEnd-pos {
+			return 0, invalidMedia("mp3: truncated frame at offset %d", pos)
 		}
+		pos += int64(frameLen)
 	}
-
-	var totalFrame uint32
-
-	buf4 := make([]byte, 4)
-	if _, err = io.ReadFull(r, buf4); err != nil {
-		return 0, err
+	if count == 0 {
+		return 0, invalidMedia("mp3: no frames")
 	}
-	switch string(buf4) {
-	case "VBRI":
-		v, err := parseVBRI(r)
-		if err != nil {
-			return 0, err
-		}
-		totalFrame = v.totalFrame
-	case "Xing", "Info":
-		x, err := parseXing(r)
-		if err != nil {
-			return 0, err
-		}
-		totalFrame = x.totalFrame
-	default:
-		fSize, err := r.Seek(0, io.SeekEnd)
-		if err != nil {
-			return 0, err
-		}
-		audioDataSize := fSize - int64(firstFrameStartPos)
-		totalFrame = uint32(audioDataSize / int64(frameLen))
-	}
-
-	duration = (float64(samplesPerFrame) / float64(sampleRate)) * float64(totalFrame)
-	return duration, nil
+	return checked(float64(count)*float64(hdr.samplesPerFrame)/float64(hdr.sampleRate), nil)
 }

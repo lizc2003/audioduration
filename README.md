@@ -29,9 +29,55 @@ if err != nil {
 }
 ```
 
+If the format is not known up front, use `Detect`:
+
+```go
+f, _ := os.Open("audio.bin")
+defer f.Close()
+
+typ, err := audioduration.Detect(f)
+if err != nil {
+	// unsupported or unreadable media
+}
+d, err := audioduration.Duration(f, typ)
+```
+
+`Detect` recognizes the format from the file's magic bytes and rewinds the
+reader to offset 0 before returning.
+
+## Errors
+
+```go
+var ErrUnsupportedFormat    = errors.New("audioduration: unsupported format")
+var ErrInvalidMedia         = errors.New("audioduration: invalid media")
+var ErrInconsistentDuration = errors.New("audioduration: declared duration inconsistent with media")
+```
+
+Media-level parse failures wrap one of these sentinels, so callers can classify
+them with `errors.Is`. Underlying reader I/O errors are passed through.
+
+When an exported parser (`Duration`, `Detect`, `FLAC`, `Mp4`, `Mp3`, `Ogg`,
+`DSD`, `Wav`, `AAC`, `WebM`) returns `err == nil`, the duration is guaranteed to
+be finite and strictly positive. A parser never returns `(0, nil)` or a
+`NaN`/`Inf` duration.
+
 ## Supported formats
 
-MP3, M4A, MP4, FLAC, DSF, OGG, WAV, AAC, WEBM
+- MP3 (ID3v2/ID3v1 aware; VBR requires a Xing/VBRI header)
+- M4A / MP4 (audio tracks only; fragmented MP4 is rejected)
+- FLAC
+- DSF
+- Ogg (Vorbis and Opus)
+- WAV (RF64 is rejected)
+- AAC (ADTS; ADIF is rejected)
+- WebM
+
+MP4, FLAC and WebM carry their duration in the container. That value can be
+forged by a crafted file. This library performs only the consistency checks
+that are possible without decoding (for example, checking a WAV data size or an
+MP3 Xing byte count against the real file length); it does not decode audio.
+Callers that need strong tamper resistance must decode the media or use a
+trusted source.
 
 ## License
 
@@ -62,3 +108,4 @@ The audio samples (files under `samples`) for package test are from following so
 * MP3 with tag, M4A, MP4, FLAC, DSF: https://github.com/dhowden/tag/tree/master/testdata
 * OGG: https://commons.wikimedia.org/wiki/File:Example.ogg
 * MP3(CBR, VBR): https://commons.wikimedia.org/w/index.php?title=File%3ABWV_543-prelude.ogg
+* Ogg/Opus: generated with ffmpeg for this repository
