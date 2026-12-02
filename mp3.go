@@ -1,6 +1,7 @@
 package audioduration
 
 import (
+	"bufio"
 	"encoding/binary"
 	"io"
 )
@@ -474,33 +475,52 @@ func Mp3(r io.ReadSeeker) (float64, error) {
 
 	// Without a Xing/VBRI index, only constant-bitrate streams are safe to
 	// measure: a mid-stream bitrate change means the frame count is unknown.
-	count := uint64(0)
-	frameLen := hdr.frameLen
-	for pos := firstPos; pos < audioEnd; count++ {
-		if pos != firstPos {
-			if _, err := r.Seek(pos, io.SeekStart); err != nil {
-				return 0, err
-			}
-			var b [4]byte
-			if _, err := io.ReadFull(r, b[:]); err != nil {
-				return 0, invalidMedia("mp3: truncated frame header")
-			}
-			h, ok := parseMP3FrameHeader(b[:])
-			if !ok {
-				return 0, invalidMedia("mp3: invalid frame header")
-			}
-			if h.bitRate != hdr.bitRate || h.layer != hdr.layer || h.sampleRate != hdr.sampleRate {
-				return 0, unsupportedFormat("mp3: variable bitrate without Xing/VBRI header")
-			}
-			frameLen = h.frameLen
-		}
-		if int64(frameLen) > audioEnd-pos {
-			return 0, invalidMedia("mp3: truncated frame at offset %d", pos)
-		}
-		pos += int64(frameLen)
-	}
-	if count == 0 {
-		return 0, invalidMedia("mp3: no frames")
+	count, err := countCBRFrames(r, firstPos, audioEnd, hdr)
+	if err != nil {
+		return 0, err
 	}
 	return checked(float64(count)*float64(hdr.samplesPerFrame)/float64(hdr.sampleRate), nil)
+}
+
+// countCBRFrames walks frame headers sequentially after the first frame. It
+// reads in bounded chunks instead of issuing one Seek per frame.
+func countCBRFrames(r io.ReadSeeker, firstPos, audioEnd int64, first mp3FrameHeader) (uint64, error) {
+	count := uint64(1)
+	pos := firstPos + int64(first.frameLen)
+	if pos > audioEnd {
+		return 0, invalidMedia("mp3: first frame exceeds file length")
+	}
+	if pos == audioEnd {
+		return count, nil
+	}
+	if _, err := r.Seek(pos, io.SeekStart); err != nil {
+		return 0, err
+	}
+
+	br := bufio.NewReaderSize(r, 64*1024)
+	for pos < audioEnd {
+		if audioEnd-pos < 4 {
+			return 0, invalidMedia("mp3: truncated frame header")
+		}
+		header, err := br.Peek(4)
+		if err != nil {
+			return 0, invalidMedia("mp3: truncated frame header")
+		}
+		h, ok := parseMP3FrameHeader(header)
+		if !ok {
+			return 0, invalidMedia("mp3: invalid frame header")
+		}
+		if h.bitRate != first.bitRate || h.layer != first.layer || h.sampleRate != first.sampleRate {
+			return 0, unsupportedFormat("mp3: variable bitrate without Xing/VBRI header")
+		}
+		if int64(h.frameLen) > audioEnd-pos {
+			return 0, invalidMedia("mp3: truncated frame at offset %d", pos)
+		}
+		if _, err := br.Discard(h.frameLen); err != nil {
+			return 0, invalidMedia("mp3: truncated frame at offset %d", pos)
+		}
+		pos += int64(h.frameLen)
+		count++
+	}
+	return count, nil
 }

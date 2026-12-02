@@ -68,3 +68,52 @@ func TestDurationResetsPosition(t *testing.T) {
 		t.Fatalf("Duration left reader at %d, want 0", pos)
 	}
 }
+
+type zeroSeekFailer struct {
+	*bytes.Reader
+	zeroSeeks int
+	failAt    int
+	failErr   error
+}
+
+func (r *zeroSeekFailer) Seek(offset int64, whence int) (int64, error) {
+	if offset == 0 && whence == io.SeekStart {
+		r.zeroSeeks++
+		if r.zeroSeeks == r.failAt {
+			return 0, r.failErr
+		}
+	}
+	return r.Reader.Seek(offset, whence)
+}
+
+func TestDurationPropagatesResetError(t *testing.T) {
+	resetErr := errors.New("reset failed")
+	r := &zeroSeekFailer{
+		Reader:  bytes.NewReader(makeFLAC(0, 34, 44100, 88200)),
+		failAt:  2,
+		failErr: resetErr,
+	}
+	d, err := Duration(r, TypeFlac)
+	if !errors.Is(err, resetErr) {
+		t.Fatalf("error = %v, want reset error", err)
+	}
+	if d != 0 {
+		t.Fatalf("duration = %v, want 0 on reset error", d)
+	}
+}
+
+func TestDetectPropagatesResetError(t *testing.T) {
+	resetErr := errors.New("reset failed")
+	r := &zeroSeekFailer{
+		Reader:  bytes.NewReader([]byte{0xFF, 0xFB, 0x90, 0x00}),
+		failAt:  2,
+		failErr: resetErr,
+	}
+	typ, err := Detect(r)
+	if !errors.Is(err, resetErr) {
+		t.Fatalf("error = %v, want reset error", err)
+	}
+	if typ != 0 {
+		t.Fatalf("type = %d, want 0 on reset error", typ)
+	}
+}

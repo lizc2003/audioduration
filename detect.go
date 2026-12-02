@@ -7,11 +7,15 @@ import (
 // Detect identifies a supported audio container from its leading bytes.
 // The reader is rewound to the start before returning, whether or not the
 // format was recognized.
-func Detect(file io.ReadSeeker) (int, error) {
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
+func Detect(file io.ReadSeeker) (typ int, err error) {
+	if _, err = file.Seek(0, io.SeekStart); err != nil {
 		return 0, err
 	}
-	defer file.Seek(0, io.SeekStart)
+	defer func() {
+		if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil && err == nil {
+			typ, err = 0, seekErr
+		}
+	}()
 
 	var head [64]byte
 	n, err := io.ReadFull(file, head[:])

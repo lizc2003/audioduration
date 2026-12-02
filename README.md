@@ -75,7 +75,7 @@ need to test their own transport or storage layer; tests here do not invoke
 - M4A / MP4 (audio tracks only; fragmented MP4 is rejected)
 - FLAC
 - DSF
-- Ogg (Vorbis and Opus)
+- Ogg (Vorbis and Opus; single logical stream only, chained or multiplexed streams are rejected)
 - WAV (RF64 is rejected)
 - AAC (ADTS; ADIF is rejected)
 - WebM

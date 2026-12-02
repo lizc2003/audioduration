@@ -2,6 +2,7 @@ package audioduration
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"math"
 	"os"
@@ -91,5 +92,33 @@ func TestOggTruncated(t *testing.T) {
 	}
 	if _, err := Ogg(bytes.NewReader(data[:len(data)/2])); !errors.Is(err, ErrInvalidMedia) {
 		t.Fatalf("error = %v, want ErrInvalidMedia", err)
+	}
+}
+
+func TestOggChained(t *testing.T) {
+	data, err := os.ReadFile("samples/example.ogg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chained := append(append([]byte{}, data...), data...)
+	if _, err := Ogg(bytes.NewReader(chained)); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("error = %v, want ErrUnsupportedFormat", err)
+	}
+}
+
+func TestOggMultipleSerial(t *testing.T) {
+	data, err := os.ReadFile("samples/example.ogg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	starts := oggPageStarts(data)
+	if len(starts) < 2 {
+		t.Fatal("expected multiple pages")
+	}
+	serial := binary.LittleEndian.Uint32(data[starts[1]+14 : starts[1]+18])
+	binary.LittleEndian.PutUint32(data[starts[1]+14:starts[1]+18], serial+1)
+
+	if _, err := Ogg(bytes.NewReader(data)); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("error = %v, want ErrUnsupportedFormat", err)
 	}
 }

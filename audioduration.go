@@ -52,14 +52,16 @@ func checked(d float64, err error) (float64, error) {
 }
 
 // Duration Get duration of specific music file type.
-func Duration(file io.ReadSeeker, filetype int) (float64, error) {
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
+func Duration(file io.ReadSeeker, filetype int) (d float64, err error) {
+	if _, err = file.Seek(0, io.SeekStart); err != nil {
 		return 0, err
 	}
-	defer file.Seek(0, io.SeekStart)
+	defer func() {
+		if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil && err == nil {
+			d, err = 0, seekErr
+		}
+	}()
 
-	var d float64
-	var err error
 	switch filetype {
 	case TypeFlac:
 		d, err = FLAC(file)

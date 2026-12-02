@@ -1,0 +1,6 @@
+.DS_Store
+.idea/
+/main
+*.test
+coverage.out
+coverage.html

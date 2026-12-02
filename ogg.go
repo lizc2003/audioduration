@@ -87,6 +87,12 @@ func Ogg(r io.ReadSeeker) (float64, error) {
 	var opusPreSkip uint16
 	var lastGranule uint64
 	sawEOS := false
+	// This reader supports a single logical bitstream. Chained or multiplexed
+	// Ogg files would make one page's granule position describe another
+	// stream, so reject them instead of guessing.
+	var streamSerial uint32
+	haveSerial := false
+	firstPage := true
 
 	for pos := int64(0); pos < fileSize; {
 		if fileSize-pos < oggPageHeaderSize {
@@ -104,7 +110,19 @@ func Ogg(r io.ReadSeeker) (float64, error) {
 		}
 		headerType := head[5]
 		granulePos := binary.LittleEndian.Uint64(head[6:14])
+		pageSerial := binary.LittleEndian.Uint32(head[14:18])
 		pageSegs := int(head[26])
+
+		if !haveSerial {
+			streamSerial = pageSerial
+			haveSerial = true
+		} else if pageSerial != streamSerial {
+			return 0, unsupportedFormat("ogg: multiple logical streams are not supported")
+		}
+		if headerType&0x02 != 0 && !firstPage {
+			return 0, unsupportedFormat("ogg: chained streams are not supported")
+		}
+		firstPage = false
 
 		tableEnd := pos + int64(oggPageHeaderSize+pageSegs)
 		if tableEnd > fileSize {

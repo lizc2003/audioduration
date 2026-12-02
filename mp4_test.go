@@ -231,3 +231,18 @@ func TestMp4SixtyFourBitAtom(t *testing.T) {
 		t.Fatalf("duration = %v, want 2.0", d)
 	}
 }
+
+func TestMp4TrackBeforeMovieHeader(t *testing.T) {
+	// Box order inside moov is not guaranteed; elst resolution must still use
+	// mvhd even when trak is parsed first.
+	trak := mp4Trak("soun", 0, 44100, 44100, mp4Edts(2000, 0x00010000))
+	moov := mp4Box("moov", trak, mp4Mvhd(1000))
+
+	d, err := Mp4(bytes.NewReader(moov))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(d-2.0) > 1e-9 {
+		t.Fatalf("duration = %v, want 2.0", d)
+	}
+}

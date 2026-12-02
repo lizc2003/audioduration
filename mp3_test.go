@@ -128,3 +128,17 @@ func TestMp3XingWithoutByteCount(t *testing.T) {
 		t.Fatalf("duration = %v, want 3.030204", d)
 	}
 }
+
+func TestMp3ManyCBRFrames(t *testing.T) {
+	const frames = 5000
+	stream := bytes.Repeat(makeMP3Frame(9), frames)
+
+	d, err := Mp3(bytes.NewReader(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := float64(frames) * 1152 / 44100
+	if math.Abs(d-want) > 1e-9 {
+		t.Fatalf("duration = %v, want %v", d, want)
+	}
+}
