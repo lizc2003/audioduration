@@ -3,6 +3,7 @@ package audioduration
 import (
 	"bytes"
 	"errors"
+	"io"
 	"math"
 	"testing"
 )
@@ -44,6 +45,39 @@ func TestFLACLargerStreamInfo(t *testing.T) {
 	}
 	if math.Abs(d-2.0) > 1e-9 {
 		t.Fatalf("duration = %v, want 2.0", d)
+	}
+}
+
+type flacReaderWithoutSeekEnd struct {
+	*bytes.Reader
+}
+
+func (r flacReaderWithoutSeekEnd) Seek(offset int64, whence int) (int64, error) {
+	if whence == io.SeekEnd {
+		return 0, errors.ErrUnsupported
+	}
+	return r.Reader.Seek(offset, whence)
+}
+
+func TestFLACFromCurrentPosition(t *testing.T) {
+	const prefix = "envelope"
+	data := append([]byte(prefix), makeFLAC(0, 34, 44100, 88200)...)
+	r := bytes.NewReader(data)
+	if _, err := r.Seek(int64(len(prefix)), io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := FLAC(r); err != nil || d != 2 {
+		t.Fatalf("duration = (%v, %v), want (2, nil)", d, err)
+	}
+}
+
+func TestFLACWithoutSeekEnd(t *testing.T) {
+	for _, size := range []uint32{34, 40} {
+		data := makeFLAC(0, size, 44100, 88200)
+		r := flacReaderWithoutSeekEnd{Reader: bytes.NewReader(data)}
+		if d, err := Duration(r, TypeFlac); err != nil || d != 2 {
+			t.Fatalf("STREAMINFO size %d: duration = (%v, %v), want (2, nil)", size, d, err)
+		}
 	}
 }
 

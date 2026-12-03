@@ -77,6 +77,54 @@ func TestMp3ID3v1Tail(t *testing.T) {
 	}
 }
 
+func TestMp3APEv2Tail(t *testing.T) {
+	data, err := os.ReadFile("samples/sample_vbr.mp3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := Mp3(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Place "TAG" exactly 128 bytes from the end of the APEv2 tag.
+	value := append([]byte("Comment with TAG"), bytes.Repeat([]byte{'x'}, 93)...)
+	item := binary.LittleEndian.AppendUint32(nil, uint32(len(value)))
+	item = binary.LittleEndian.AppendUint32(item, 0) // text item
+	item = append(item, "Comment\x00"...)
+	item = append(item, value...)
+	var footer [32]byte
+	copy(footer[:8], "APETAGEX")
+	binary.LittleEndian.PutUint32(footer[8:12], 2000)
+	binary.LittleEndian.PutUint32(footer[12:16], uint32(len(item)+len(footer)))
+	binary.LittleEndian.PutUint32(footer[16:20], 1)
+
+	t.Run("footer only", func(t *testing.T) {
+		tagged := append(bytes.Clone(data), item...)
+		tagged = append(tagged, footer[:]...)
+		got, err := Mp3(bytes.NewReader(tagged))
+		if err != nil || got != want {
+			t.Fatalf("duration = (%v, %v), want (%v, nil)", got, err, want)
+		}
+	})
+	t.Run("header and footer before ID3v1", func(t *testing.T) {
+		header := footer
+		binary.LittleEndian.PutUint32(header[20:24], 0xa0000000)
+		tagFooter := footer
+		binary.LittleEndian.PutUint32(tagFooter[20:24], 0x80000000)
+		var id3 [128]byte
+		copy(id3[:], "TAG")
+		tagged := append(bytes.Clone(data), header[:]...)
+		tagged = append(tagged, item...)
+		tagged = append(tagged, tagFooter[:]...)
+		tagged = append(tagged, id3[:]...)
+		got, err := Duration(bytes.NewReader(tagged), TypeMp3)
+		if err != nil || got != want {
+			t.Fatalf("duration = (%v, %v), want (%v, nil)", got, err, want)
+		}
+	})
+}
+
 func TestMp3ID3v2ExceedsFile(t *testing.T) {
 	b := make([]byte, 10)
 	copy(b, "ID3")
@@ -193,7 +241,7 @@ func TestMp3VBRWithoutByteCount(t *testing.T) {
 }
 
 func TestMp3ScanAcrossBufferBoundary(t *testing.T) {
-	const chunk = 64 * 1024
+	const chunk = 64*1024 - 3
 	for _, offset := range []int{chunk - 3, chunk - 2, chunk - 1} {
 		stream := make([]byte, offset)
 		stream = append(stream, makeMP3Frame(9)...)

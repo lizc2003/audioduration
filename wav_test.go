@@ -123,6 +123,54 @@ func TestWavPCMByteRateMismatch(t *testing.T) {
 	}
 }
 
+func TestWavExtensiblePCM(t *testing.T) {
+	format := wavFmtPayload(0xfffe, 48000, 288000, 6)
+	binary.LittleEndian.PutUint16(format[2:4], 2) // stereo
+	binary.LittleEndian.PutUint16(format[14:16], 24)
+	format = append(format, 22, 0, 24, 0, 3, 0, 0, 0)
+	format = append(format, "\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"...)
+	data := wavChunk("data", make([]byte, 2880))
+
+	body := append([]byte("WAVE"), wavChunk("fmt ", format)...)
+	wav := wavWithBody("RIFF", append(body, data...))
+	if d, err := Wav(bytes.NewReader(wav)); err != nil || math.Abs(d-0.01) > 1e-9 {
+		t.Fatalf("duration = (%v, %v), want (0.01, nil)", d, err)
+	}
+
+	binary.LittleEndian.PutUint32(format[8:12], 2880000)
+	body = append([]byte("WAVE"), wavChunk("fmt ", format)...)
+	wav = wavWithBody("RIFF", append(body, data...))
+	if _, err := Wav(bytes.NewReader(wav)); !errors.Is(err, ErrInvalidMedia) {
+		t.Fatalf("inconsistent byte rate error = %v, want ErrInvalidMedia", err)
+	}
+}
+
+func TestWavDuplicateFormatChunks(t *testing.T) {
+	body := append([]byte("WAVE"), wavChunk("fmt ", wavFmtPayload(1, 8000, 16000, 2))...)
+	body = append(body, wavChunk("data", make([]byte, 1600))...)
+	body = append(body, wavChunk("fmt ", wavFmtPayload(1, 16000, 32000, 2))...)
+	if _, err := Wav(bytes.NewReader(wavWithBody("RIFF", body))); !errors.Is(err, ErrInvalidMedia) {
+		t.Fatalf("error = %v, want ErrInvalidMedia", err)
+	}
+}
+
+func TestWavDataChunksBeforeFormat(t *testing.T) {
+	format := wavChunk("fmt ", wavFmtPayload(1, 8000, 16000, 2))
+	for _, size := range []int{1600, 1601} {
+		body := append([]byte("WAVE"), wavChunk("data", make([]byte, size))...)
+		body = append(body, wavChunk("data", make([]byte, size))...)
+		body = append(body, format...)
+		d, err := Wav(bytes.NewReader(wavWithBody("RIFF", body)))
+		if size == 1601 {
+			if !errors.Is(err, ErrInvalidMedia) {
+				t.Fatalf("unaligned chunks error = %v, want ErrInvalidMedia", err)
+			}
+		} else if err != nil || math.Abs(d-0.2) > 1e-9 {
+			t.Fatalf("aligned chunks duration = (%v, %v), want (0.2, nil)", d, err)
+		}
+	}
+}
+
 func TestWavRF64(t *testing.T) {
 	if _, err := Wav(bytes.NewReader(makeWAV("RF64", 16000, 2, 1600, 1600))); !errors.Is(err, ErrUnsupportedFormat) {
 		t.Fatalf("RF64 error = %v, want ErrUnsupportedFormat", err)

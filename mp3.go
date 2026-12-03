@@ -349,6 +349,62 @@ func findMP3Frame(r io.ReadSeeker, start, end int64) (int64, mp3FrameHeader, err
 	return 0, mp3FrameHeader{}, invalidMedia("mp3: no valid frame found")
 }
 
+// mp3APEv2Start returns the start of an APEv2 tag ending at end, if present.
+func mp3APEv2Start(r io.ReadSeeker, start, end int64) (int64, error) {
+	const (
+		tagBlockSize = 32
+		hasHeader    = 1 << 31
+		lacksFooter  = 1 << 30
+		isHeader     = 1 << 29
+	)
+	if end-start < tagBlockSize {
+		return end, nil
+	}
+	if _, err := r.Seek(end-tagBlockSize, io.SeekStart); err != nil {
+		return 0, err
+	}
+	var footer [tagBlockSize]byte
+	if err := readFull(r, footer[:], "mp3: truncated APEv2 footer"); err != nil {
+		return 0, err
+	}
+	if string(footer[:8]) != "APETAGEX" || binary.LittleEndian.Uint32(footer[8:12]) != 2000 {
+		return end, nil
+	}
+
+	flags := binary.LittleEndian.Uint32(footer[20:24])
+	if flags&(lacksFooter|isHeader) != 0 {
+		return 0, invalidMedia("mp3: invalid APEv2 footer")
+	}
+	// The stored size includes the footer but excludes the optional header.
+	size := int64(binary.LittleEndian.Uint32(footer[12:16]))
+	if size < tagBlockSize {
+		return 0, invalidMedia("mp3: invalid APEv2 tag size")
+	}
+	if flags&hasHeader != 0 {
+		size += tagBlockSize
+	}
+	if size > end-start {
+		return 0, invalidMedia("mp3: APEv2 tag exceeds audio bounds")
+	}
+
+	tagStart := end - size
+	if flags&hasHeader != 0 {
+		if _, err := r.Seek(tagStart, io.SeekStart); err != nil {
+			return 0, err
+		}
+		var header [tagBlockSize]byte
+		if err := readFull(r, header[:], "mp3: truncated APEv2 header"); err != nil {
+			return 0, err
+		}
+		expectedHeader := footer
+		binary.LittleEndian.PutUint32(expectedHeader[20:24], flags|isHeader)
+		if header != expectedHeader {
+			return 0, invalidMedia("mp3: APEv2 header does not match footer")
+		}
+	}
+	return tagStart, nil
+}
+
 // Mp3 Calculate mp3 files duration.
 func Mp3(r io.ReadSeeker) (float64, error) {
 	fileSize, err := r.Seek(0, io.SeekEnd)
@@ -372,9 +428,14 @@ func Mp3(r io.ReadSeeker) (float64, error) {
 		}
 	}
 
-	// An ID3v1 tag is a fixed 128-byte block at the end of the file.
-	audioEnd := fileSize
-	if fileSize >= 128 {
+	// Check for an APEv2 footer before probing for ID3v1 so text in the
+	// APEv2 tag cannot be mistaken for ID3v1. When both tags are present,
+	// APEv2 precedes the final 128-byte ID3v1 block.
+	audioEnd, err := mp3APEv2Start(r, audioStart, fileSize)
+	if err != nil {
+		return 0, err
+	}
+	if audioEnd == fileSize && fileSize-audioStart >= 128 {
 		if _, err := r.Seek(fileSize-128, io.SeekStart); err != nil {
 			return 0, err
 		}
@@ -383,7 +444,10 @@ func Mp3(r io.ReadSeeker) (float64, error) {
 			return 0, err
 		}
 		if string(tag[:]) == "TAG" {
-			audioEnd = fileSize - 128
+			audioEnd, err = mp3APEv2Start(r, audioStart, fileSize-128)
+			if err != nil {
+				return 0, err
+			}
 		}
 	}
 	if audioEnd <= audioStart {

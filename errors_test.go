@@ -156,30 +156,18 @@ func TestDetectPreservesID3IOError(t *testing.T) {
 	}
 }
 
-type zeroStartReadFailer struct {
+type flacReadFailer struct {
 	*bytes.Reader
-	armed bool
-	err   error
+	err error
 }
 
-func (r *zeroStartReadFailer) Read(p []byte) (int, error) {
-	if r.armed {
-		return 0, r.err
-	}
-	return r.Reader.Read(p)
-}
-
-func (r *zeroStartReadFailer) Seek(offset int64, whence int) (int64, error) {
-	pos, err := r.Reader.Seek(offset, whence)
-	if err == nil && offset == 0 && whence == io.SeekStart {
-		r.armed = true
-	}
-	return pos, err
+func (r *flacReadFailer) Read([]byte) (int, error) {
+	return 0, r.err
 }
 
 func TestFLACPreservesIOError(t *testing.T) {
 	ioErr := errors.New("reader failed")
-	r := &zeroStartReadFailer{
+	r := &flacReadFailer{
 		Reader: bytes.NewReader(makeFLAC(0, 34, 44100, 88200)),
 		err:    ioErr,
 	}

@@ -3,7 +3,12 @@ package audioduration
 import (
 	"encoding/binary"
 	"io"
-	"math"
+)
+
+const (
+	wavFormatPCM        = 0x0001
+	wavFormatExtensible = 0xfffe
+	wavPCMSubFormat     = "\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 )
 
 // Wav Calculate wav files duration.
@@ -45,13 +50,13 @@ func Wav(r io.ReadSeeker) (float64, error) {
 		return 0, invalidMedia("wav: invalid RIFF size")
 	}
 
-	var audioFormat uint16
-	var sampleRate uint32
 	var bytesPerSec uint32
 	var blockAlign uint16
-	var dataSizes []uint32
+	var totalData uint64
+	var dataSizeGCD uint32
 	haveFmt := false
 
+	var chunk [8]byte
 	for cur := int64(12); cur < riffEnd; {
 		if riffEnd-cur < 8 {
 			return 0, invalidMedia("wav: truncated chunk header")
@@ -59,7 +64,6 @@ func Wav(r io.ReadSeeker) (float64, error) {
 		if _, err := r.Seek(cur, io.SeekStart); err != nil {
 			return 0, err
 		}
-		var chunk [8]byte
 		if err := readFull(r, chunk[:], "wav: truncated chunk header"); err != nil {
 			return 0, err
 		}
@@ -75,11 +79,14 @@ func Wav(r io.ReadSeeker) (float64, error) {
 			if chunkID == "data" {
 				return 0, inconsistentDuration("wav: data chunk size exceeds RIFF container")
 			}
-			return 0, invalidMedia("wav: chunk %q exceeds RIFF container", chunkID)
+			return 0, invalidMedia("wav: chunk %q exceeds RIFF container", chunk[:4])
 		}
 
 		switch chunkID {
 		case "fmt ":
+			if haveFmt {
+				return 0, invalidMedia("wav: duplicate fmt chunk")
+			}
 			if chunkSize < 16 {
 				return 0, invalidMedia("wav: fmt chunk is too short")
 			}
@@ -87,15 +94,31 @@ func Wav(r io.ReadSeeker) (float64, error) {
 			if err := readFull(r, format[:], "wav: truncated fmt chunk"); err != nil {
 				return 0, err
 			}
-			audioFormat = binary.LittleEndian.Uint16(format[0:2])
-			sampleRate = binary.LittleEndian.Uint32(format[4:8])
+			audioFormat := binary.LittleEndian.Uint16(format[0:2])
+			sampleRate := binary.LittleEndian.Uint32(format[4:8])
 			bytesPerSec = binary.LittleEndian.Uint32(format[8:12])
 			blockAlign = binary.LittleEndian.Uint16(format[12:14])
 			if sampleRate == 0 || bytesPerSec == 0 || blockAlign == 0 {
 				return 0, invalidMedia("wav: invalid sample rate, byte rate or block alignment")
 			}
+			isPCM := audioFormat == wavFormatPCM
+			if audioFormat == wavFormatExtensible {
+				// cbSize, valid bits, channel mask and the SubFormat GUID.
+				var extension [24]byte
+				if chunkSize < uint32(len(format)+len(extension)) {
+					return 0, invalidMedia("wav: extensible fmt chunk is too short")
+				}
+				if err := readFull(r, extension[:], "wav: truncated extensible fmt chunk"); err != nil {
+					return 0, err
+				}
+				extensionSize := uint32(binary.LittleEndian.Uint16(extension[:2]))
+				if extensionSize < 22 || extensionSize > chunkSize-18 {
+					return 0, invalidMedia("wav: invalid fmt extension size")
+				}
+				isPCM = string(extension[8:24]) == wavPCMSubFormat
+			}
 			// For PCM these fields are redundant and independently checkable.
-			if audioFormat == 1 && uint64(bytesPerSec) != uint64(sampleRate)*uint64(blockAlign) {
+			if isPCM && uint64(bytesPerSec) != uint64(sampleRate)*uint64(blockAlign) {
 				return 0, invalidMedia("wav: PCM byte rate does not match sample rate and block alignment")
 			}
 			haveFmt = true
@@ -103,7 +126,12 @@ func Wav(r io.ReadSeeker) (float64, error) {
 			if chunkSize == 0 {
 				return 0, invalidMedia("wav: empty data chunk")
 			}
-			dataSizes = append(dataSizes, chunkSize)
+			totalData += uint64(chunkSize)
+			// Block alignment divides each size exactly when it divides their
+			// GCD. This also handles data chunks that appear before fmt.
+			for size := chunkSize; size != 0; {
+				dataSizeGCD, size = size, dataSizeGCD%size
+			}
 		}
 
 		next := payloadStart + int64(chunkSize)
@@ -119,19 +147,11 @@ func Wav(r io.ReadSeeker) (float64, error) {
 	if !haveFmt {
 		return 0, invalidMedia("wav: missing fmt chunk")
 	}
-	if len(dataSizes) == 0 {
+	if totalData == 0 {
 		return 0, invalidMedia("wav: missing data chunk")
 	}
-
-	var totalData uint64
-	for _, size := range dataSizes {
-		if size%uint32(blockAlign) != 0 {
-			return 0, invalidMedia("wav: data size is not aligned to block alignment")
-		}
-		if totalData > math.MaxUint64-uint64(size) {
-			return 0, invalidMedia("wav: total data size overflow")
-		}
-		totalData += uint64(size)
+	if dataSizeGCD%uint32(blockAlign) != 0 {
+		return 0, invalidMedia("wav: data size is not aligned to block alignment")
 	}
 
 	return checked(float64(totalData)/float64(bytesPerSec), nil)

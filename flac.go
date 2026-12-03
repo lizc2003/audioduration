@@ -6,16 +6,8 @@ import (
 
 // https://xiph.org/flac/format.html#metadata_block_streaminfo
 
-// FLAC Calculate flac files duration.
+// FLAC calculates the duration of a FLAC stream at the reader's current position.
 func FLAC(r io.ReadSeeker) (float64, error) {
-	fileSize, err := r.Seek(0, io.SeekEnd)
-	if err != nil {
-		return 0, err
-	}
-	if _, err := r.Seek(0, io.SeekStart); err != nil {
-		return 0, err
-	}
-
 	var magic [4]byte
 	if err := readFull(r, magic[:], "flac: truncated header"); err != nil {
 		return 0, err
@@ -43,16 +35,9 @@ func FLAC(r io.ReadSeeker) (float64, error) {
 	if err := readFull(r, si[:], "flac: truncated STREAMINFO block"); err != nil {
 		return 0, err
 	}
-	if blockSize > 34 {
-		pos, err := r.Seek(0, io.SeekCurrent)
-		if err != nil {
-			return 0, err
-		}
-		if int64(blockSize-34) > fileSize-pos {
-			return 0, invalidMedia("flac: STREAMINFO block exceeds file length")
-		}
-		if _, err := r.Seek(int64(blockSize-34), io.SeekCurrent); err != nil {
-			return 0, err
+	if remaining := int64(blockSize) - int64(len(si)); remaining > 0 {
+		if _, err := io.CopyN(io.Discard, r, remaining); err != nil {
+			return 0, readError(err, "flac: truncated STREAMINFO block")
 		}
 	}
 
