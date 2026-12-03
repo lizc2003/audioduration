@@ -131,3 +131,38 @@ func TestWebMTruncated(t *testing.T) {
 		t.Fatalf("error = %v, want ErrInvalidMedia", err)
 	}
 }
+
+func ebmlElemSized(id []byte, declared int, payload []byte) []byte {
+	b := append([]byte{}, id...)
+	b = append(b, ebmlSize(declared)...)
+	return append(b, payload...)
+}
+
+func TestWebMInfoChildCrossesParent(t *testing.T) {
+	var dur [8]byte
+	binary.BigEndian.PutUint64(dur[:], math.Float64bits(2000.0))
+	duration := ebmlElem(durationID, dur[:])
+	// Info declares one byte but actually contains a Duration element.
+	info := ebmlElemSized(infoID, 1, duration)
+	segment := ebmlElem(segmentID, info)
+	data := append(ebmlElem(ebmlID, nil), segment...)
+
+	if _, err := WebM(bytes.NewReader(data)); !errors.Is(err, ErrInvalidMedia) {
+		t.Fatalf("error = %v, want ErrInvalidMedia", err)
+	}
+}
+
+func TestWebMSegmentChildCrossesParent(t *testing.T) {
+	body := append([]byte{}, infoID...)
+	body = append(body, 0x8b) // Info size 11
+	body = append(body, make([]byte, 11)...)
+
+	segment := append([]byte{}, segmentID...)
+	segment = append(segment, ebmlSize(3)...) // declares only 3 payload bytes
+	segment = append(segment, body...)
+	data := append(ebmlElem(ebmlID, nil), segment...)
+
+	if _, err := WebM(bytes.NewReader(data)); !errors.Is(err, ErrInvalidMedia) {
+		t.Fatalf("error = %v, want ErrInvalidMedia", err)
+	}
+}

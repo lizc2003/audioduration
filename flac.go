@@ -8,17 +8,25 @@ import (
 
 // FLAC Calculate flac files duration.
 func FLAC(r io.ReadSeeker) (float64, error) {
+	fileSize, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+
 	var magic [4]byte
-	if _, err := io.ReadFull(r, magic[:]); err != nil {
-		return 0, invalidMedia("flac: truncated header")
+	if err := readFull(r, magic[:], "flac: truncated header"); err != nil {
+		return 0, err
 	}
 	if string(magic[:]) != "fLaC" {
 		return 0, invalidMedia("flac: expected 'fLaC' at file start")
 	}
 
 	var blockHeader [4]byte
-	if _, err := io.ReadFull(r, blockHeader[:]); err != nil {
-		return 0, invalidMedia("flac: missing STREAMINFO block")
+	if err := readFull(r, blockHeader[:], "flac: missing STREAMINFO block"); err != nil {
+		return 0, err
 	}
 	blockType := blockHeader[0] & 0x7f
 	// The low three bytes hold the metadata block length.
@@ -32,10 +40,17 @@ func FLAC(r io.ReadSeeker) (float64, error) {
 
 	// STREAMINFO is fixed at 34 bytes; never allocate the declared block size.
 	var si [34]byte
-	if _, err := io.ReadFull(r, si[:]); err != nil {
-		return 0, invalidMedia("flac: truncated STREAMINFO block")
+	if err := readFull(r, si[:], "flac: truncated STREAMINFO block"); err != nil {
+		return 0, err
 	}
 	if blockSize > 34 {
+		pos, err := r.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return 0, err
+		}
+		if int64(blockSize-34) > fileSize-pos {
+			return 0, invalidMedia("flac: STREAMINFO block exceeds file length")
+		}
 		if _, err := r.Seek(int64(blockSize-34), io.SeekCurrent); err != nil {
 			return 0, err
 		}

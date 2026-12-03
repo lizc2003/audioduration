@@ -36,7 +36,7 @@ func WebM(r io.ReadSeeker) (float64, error) {
 		}
 		id, size, unknown, err := readElementHeader(r)
 		if err != nil {
-			return 0, invalidMedia("webm: invalid element header")
+			return 0, readError(err, "webm: invalid element header")
 		}
 		headerEnd, err := r.Seek(0, io.SeekCurrent)
 		if err != nil {
@@ -48,6 +48,10 @@ func WebM(r io.ReadSeeker) (float64, error) {
 			if id != ebmlIdEBML {
 				return 0, invalidMedia("webm: not an EBML file")
 			}
+		}
+
+		if headerEnd > fileSize {
+			return 0, invalidMedia("webm: element header exceeds file length")
 		}
 
 		switch id {
@@ -92,13 +96,16 @@ func readDurationInSegment(r io.ReadSeeker, start, segEnd int64) (float64, bool,
 		}
 		id, size, unknown, err := readElementHeader(r)
 		if err != nil {
-			return 0, false, invalidMedia("webm: invalid segment child header")
+			return 0, false, readError(err, "webm: invalid segment child header")
 		}
 		headerEnd, err := r.Seek(0, io.SeekCurrent)
 		if err != nil {
 			return 0, false, err
 		}
 
+		if headerEnd > segEnd {
+			return 0, false, invalidMedia("webm: segment child header exceeds segment")
+		}
 		childEnd := segEnd
 		if !unknown {
 			if size > uint64(segEnd-headerEnd) {
@@ -133,7 +140,7 @@ func readDurationInInfo(r io.ReadSeeker, start, infoEnd int64) (float64, bool, e
 		}
 		id, size, unknown, err := readElementHeader(r)
 		if err != nil {
-			return 0, false, invalidMedia("webm: invalid info child header")
+			return 0, false, readError(err, "webm: invalid info child header")
 		}
 		headerEnd, err := r.Seek(0, io.SeekCurrent)
 		if err != nil {
@@ -142,7 +149,7 @@ func readDurationInInfo(r io.ReadSeeker, start, infoEnd int64) (float64, bool, e
 		if unknown {
 			return 0, false, invalidMedia("webm: unknown-size element inside info")
 		}
-		if size > uint64(infoEnd-headerEnd) {
+		if headerEnd > infoEnd || size > uint64(infoEnd-headerEnd) {
 			return 0, false, invalidMedia("webm: info child exceeds info")
 		}
 		childEnd := headerEnd + int64(size)
@@ -153,8 +160,8 @@ func readDurationInInfo(r io.ReadSeeker, start, infoEnd int64) (float64, bool, e
 				return 0, false, invalidMedia("webm: duration has invalid size")
 			}
 			var b [8]byte
-			if _, err := io.ReadFull(r, b[:size]); err != nil {
-				return 0, false, invalidMedia("webm: truncated duration")
+			if err := readFull(r, b[:size], "webm: truncated duration"); err != nil {
+				return 0, false, err
 			}
 			if size == 4 {
 				duration = float64(math.Float32frombits(binary.BigEndian.Uint32(b[:4])))
@@ -170,8 +177,8 @@ func readDurationInInfo(r io.ReadSeeker, start, infoEnd int64) (float64, bool, e
 				return 0, false, invalidMedia("webm: invalid timecode scale size")
 			}
 			var b [8]byte
-			if _, err := io.ReadFull(r, b[:size]); err != nil {
-				return 0, false, invalidMedia("webm: truncated timecode scale")
+			if err := readFull(r, b[:size], "webm: truncated timecode scale"); err != nil {
+				return 0, false, err
 			}
 			timeScale = 0
 			for i := uint64(0); i < size; i++ {

@@ -102,8 +102,8 @@ func Ogg(r io.ReadSeeker) (float64, error) {
 			return 0, err
 		}
 		var head [oggPageHeaderSize]byte
-		if _, err := io.ReadFull(r, head[:]); err != nil {
-			return 0, invalidMedia("ogg: truncated page header")
+		if err := readFull(r, head[:], "ogg: truncated page header"); err != nil {
+			return 0, err
 		}
 		if string(head[0:4]) != "OggS" {
 			return 0, invalidMedia("ogg: missing OggS capture pattern")
@@ -129,8 +129,8 @@ func Ogg(r io.ReadSeeker) (float64, error) {
 			return 0, invalidMedia("ogg: truncated segment table")
 		}
 		segTable := make([]byte, pageSegs)
-		if _, err := io.ReadFull(r, segTable); err != nil {
-			return 0, invalidMedia("ogg: truncated segment table")
+		if err := readFull(r, segTable, "ogg: truncated segment table"); err != nil {
+			return 0, err
 		}
 		var dataSize int64
 		for _, seg := range segTable {
@@ -143,6 +143,9 @@ func Ogg(r io.ReadSeeker) (float64, error) {
 		}
 
 		if headerType&0x04 != 0 {
+			if granulePos == ^uint64(0) {
+				return 0, invalidMedia("ogg: EOS page has no granule position")
+			}
 			lastGranule = granulePos
 			sawEOS = true
 		}
@@ -156,8 +159,8 @@ func Ogg(r io.ReadSeeker) (float64, error) {
 			if _, err := r.Seek(dataStart, io.SeekStart); err != nil {
 				return 0, err
 			}
-			if _, err := io.ReadFull(r, magic); err != nil {
-				return 0, invalidMedia("ogg: truncated codec header")
+			if err := readFull(r, magic, "ogg: truncated codec header"); err != nil {
+				return 0, err
 			}
 
 			switch {
@@ -170,7 +173,7 @@ func Ogg(r io.ReadSeeker) (float64, error) {
 				}
 				vih, err := parseIdentHdr(r)
 				if err != nil {
-					return 0, invalidMedia("ogg: invalid vorbis identification header")
+					return 0, readError(err, "ogg: invalid vorbis identification header")
 				}
 				if vih.audioSampleRate == 0 {
 					return 0, invalidMedia("ogg: zero vorbis sample rate")
@@ -182,8 +185,8 @@ func Ogg(r io.ReadSeeker) (float64, error) {
 					return 0, invalidMedia("ogg: truncated opus head")
 				}
 				var rest [8]byte
-				if _, err := io.ReadFull(r, rest[:]); err != nil {
-					return 0, invalidMedia("ogg: truncated opus head")
+				if err := readFull(r, rest[:], "ogg: truncated opus head"); err != nil {
+					return 0, err
 				}
 				// version(1), channels(1), preSkip(uint16 LE), inputSampleRate(uint32 LE)
 				opusPreSkip = binary.LittleEndian.Uint16(rest[2:4])

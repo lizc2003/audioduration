@@ -117,3 +117,73 @@ func TestDetectPropagatesResetError(t *testing.T) {
 		t.Fatalf("type = %d, want 0 on reset error", typ)
 	}
 }
+
+type id3ReadFailer struct {
+	*bytes.Reader
+	armed bool
+	err   error
+}
+
+func (r *id3ReadFailer) Read(p []byte) (int, error) {
+	if r.armed {
+		return 0, r.err
+	}
+	return r.Reader.Read(p)
+}
+
+func (r *id3ReadFailer) Seek(offset int64, whence int) (int64, error) {
+	pos, err := r.Reader.Seek(offset, whence)
+	if err == nil && offset == 10 && whence == io.SeekStart {
+		r.armed = true
+	}
+	return pos, err
+}
+
+func TestDetectPreservesID3IOError(t *testing.T) {
+	ioErr := errors.New("reader failed")
+	data := make([]byte, 12)
+	copy(data, "ID3")
+	data[3], data[4] = 4, 0 // synchsafe tag size is zero
+	copy(data[10:], []byte{0xFF, 0xFB})
+
+	r := &id3ReadFailer{Reader: bytes.NewReader(data), err: ioErr}
+	typ, err := Detect(r)
+	if !errors.Is(err, ioErr) {
+		t.Fatalf("error = %v, want underlying reader error", err)
+	}
+	if typ != 0 {
+		t.Fatalf("type = %d, want 0", typ)
+	}
+}
+
+type zeroStartReadFailer struct {
+	*bytes.Reader
+	armed bool
+	err   error
+}
+
+func (r *zeroStartReadFailer) Read(p []byte) (int, error) {
+	if r.armed {
+		return 0, r.err
+	}
+	return r.Reader.Read(p)
+}
+
+func (r *zeroStartReadFailer) Seek(offset int64, whence int) (int64, error) {
+	pos, err := r.Reader.Seek(offset, whence)
+	if err == nil && offset == 0 && whence == io.SeekStart {
+		r.armed = true
+	}
+	return pos, err
+}
+
+func TestFLACPreservesIOError(t *testing.T) {
+	ioErr := errors.New("reader failed")
+	r := &zeroStartReadFailer{
+		Reader: bytes.NewReader(makeFLAC(0, 34, 44100, 88200)),
+		err:    ioErr,
+	}
+	if _, err := FLAC(r); !errors.Is(err, ioErr) {
+		t.Fatalf("error = %v, want underlying reader error", err)
+	}
+}

@@ -30,10 +30,7 @@ type fmtChunk struct {
 }
 
 func readDSD(r io.ReadSeeker, b []byte) error {
-	if _, err := io.ReadFull(r, b); err != nil {
-		return invalidMedia("dsd: truncated file")
-	}
-	return nil
+	return readFull(r, b, "dsd: truncated file")
 }
 
 // DSD Calculate dsd files duration.

@@ -321,8 +321,11 @@ func findMP3Frame(r io.ReadSeeker, start, end int64) (int64, mp3FrameHeader, err
 		if end-pos < n {
 			n = end - pos
 		}
+		if carryN > 0 {
+			copy(buf[:carryN], carry[:carryN])
+		}
 		if _, err := io.ReadFull(r, buf[carryN:carryN+int(n)]); err != nil {
-			return 0, mp3FrameHeader{}, invalidMedia("mp3: truncated frame scan")
+			return 0, mp3FrameHeader{}, readError(err, "mp3: truncated frame scan")
 		}
 		data := buf[:carryN+int(n)]
 		base := pos - int64(carryN)
@@ -376,8 +379,8 @@ func Mp3(r io.ReadSeeker) (float64, error) {
 			return 0, err
 		}
 		var tag [3]byte
-		if _, err := io.ReadFull(r, tag[:]); err != nil {
-			return 0, invalidMedia("mp3: truncated ID3v1 tag")
+		if err := readFull(r, tag[:], "mp3: truncated ID3v1 tag"); err != nil {
+			return 0, err
 		}
 		if string(tag[:]) == "TAG" {
 			audioEnd = fileSize - 128
@@ -412,14 +415,14 @@ func Mp3(r io.ReadSeeker) (float64, error) {
 			return 0, err
 		}
 		var magic [4]byte
-		if _, err := io.ReadFull(r, magic[:]); err != nil {
-			return 0, invalidMedia("mp3: truncated frame metadata")
+		if err := readFull(r, magic[:], "mp3: truncated frame metadata"); err != nil {
+			return 0, err
 		}
 		switch string(magic[:]) {
 		case "VBRI":
 			v, err := parseVBRI(r)
 			if err != nil {
-				return 0, invalidMedia("mp3: invalid VBRI header")
+				return 0, readError(err, "mp3: invalid VBRI header")
 			}
 			totalFrame = uint64(v.totalFrame)
 			declaredBytes = uint64(v.totalSize)
@@ -427,7 +430,7 @@ func Mp3(r io.ReadSeeker) (float64, error) {
 		case "Xing", "Info":
 			x, err := parseXing(r)
 			if err != nil {
-				return 0, invalidMedia("mp3: invalid Xing header")
+				return 0, readError(err, "mp3: invalid Xing header")
 			}
 			totalFrame = uint64(x.totalFrame)
 			declaredBytes = uint64(x.totalBytes)
@@ -440,84 +443,88 @@ func Mp3(r io.ReadSeeker) (float64, error) {
 		if totalFrame == 0 {
 			return 0, invalidMedia("mp3: Xing/VBRI frame count is zero")
 		}
-		declared := declaredBytes
-		refFrameLen := hdr.frameLen
-		if declared == 0 {
-			// The first frame often carries only Xing/VBRI metadata and is
-			// shorter than the audio frames. Prefer the next frame's length.
-			if nextPos := firstPos + int64(hdr.frameLen); nextPos+4 <= audioEnd {
-				if _, err := r.Seek(nextPos, io.SeekStart); err == nil {
-					var b [4]byte
-					if _, err := io.ReadFull(r, b[:]); err == nil {
-						if next, ok := parseMP3FrameHeader(b[:]); ok {
-							refFrameLen = next.frameLen
-						}
-					}
-				}
+
+		// The first frame carries the Xing/VBRI header, not audio. Count the
+		// real frames after it so the returned duration does not depend on
+		// the header's declared count alone.
+		scanned, err := walkMP3Frames(r, firstPos+int64(hdr.frameLen), audioEnd, nil)
+		if err != nil {
+			return 0, err
+		}
+		if scanned == 0 {
+			return 0, invalidMedia("mp3: no audio frames after metadata")
+		}
+		// Some encoders include the metadata frame in their count, so the
+		// declared value may be one larger. A count smaller than the scanned
+		// audio frames would under-report the duration.
+		if diff := int64(scanned) - int64(totalFrame); diff < -1 || diff > 0 {
+			return 0, inconsistentDuration("mp3: header declares %d frames, scanned %d", totalFrame, scanned)
+		}
+
+		if declaredBytes > 0 {
+			tolerance := uint64(2 * hdr.frameLen)
+			if pct := audioBytes / 50; pct > tolerance {
+				tolerance = pct
 			}
-			declared = totalFrame * uint64(refFrameLen)
+			var diff uint64
+			if declaredBytes > audioBytes {
+				diff = declaredBytes - audioBytes
+			} else {
+				diff = audioBytes - declaredBytes
+			}
+			if diff > tolerance {
+				return 0, inconsistentDuration("mp3: header declares %d bytes, file has %d", declaredBytes, audioBytes)
+			}
 		}
-		tolerance := uint64(2 * refFrameLen)
-		if pct := audioBytes / 50; pct > tolerance {
-			tolerance = pct
-		}
-		var diff uint64
-		if declared > audioBytes {
-			diff = declared - audioBytes
-		} else {
-			diff = audioBytes - declared
-		}
-		if diff > tolerance {
-			return 0, inconsistentDuration("mp3: header declares %d bytes, file has %d", declared, audioBytes)
-		}
-		return checked(float64(totalFrame)*float64(hdr.samplesPerFrame)/float64(hdr.sampleRate), nil)
+		return checked(float64(scanned)*float64(hdr.samplesPerFrame)/float64(hdr.sampleRate), nil)
 	}
 
 	// Without a Xing/VBRI index, only constant-bitrate streams are safe to
 	// measure: a mid-stream bitrate change means the frame count is unknown.
-	count, err := countCBRFrames(r, firstPos, audioEnd, hdr)
+	count, err := walkMP3Frames(r, firstPos, audioEnd, &hdr)
 	if err != nil {
 		return 0, err
 	}
 	return checked(float64(count)*float64(hdr.samplesPerFrame)/float64(hdr.sampleRate), nil)
 }
 
-// countCBRFrames walks frame headers sequentially after the first frame. It
-// reads in bounded chunks instead of issuing one Seek per frame.
-func countCBRFrames(r io.ReadSeeker, firstPos, audioEnd int64, first mp3FrameHeader) (uint64, error) {
-	count := uint64(1)
-	pos := firstPos + int64(first.frameLen)
-	if pos > audioEnd {
-		return 0, invalidMedia("mp3: first frame exceeds file length")
+// walkMP3Frames counts frame headers sequentially from start to end. When cbr
+// is non-nil it also rejects any frame whose bitrate, layer or sample rate
+// differs from the reference frame. It reads in bounded chunks instead of
+// issuing one Seek per frame.
+func walkMP3Frames(r io.ReadSeeker, start, end int64, cbr *mp3FrameHeader) (uint64, error) {
+	if start > end {
+		return 0, invalidMedia("mp3: frame start is past end of audio")
 	}
-	if pos == audioEnd {
-		return count, nil
+	if start == end {
+		return 0, nil
 	}
-	if _, err := r.Seek(pos, io.SeekStart); err != nil {
+	if _, err := r.Seek(start, io.SeekStart); err != nil {
 		return 0, err
 	}
 
 	br := bufio.NewReaderSize(r, 64*1024)
-	for pos < audioEnd {
-		if audioEnd-pos < 4 {
+	var count uint64
+	for pos := start; pos < end; {
+		if end-pos < 4 {
 			return 0, invalidMedia("mp3: truncated frame header")
 		}
 		header, err := br.Peek(4)
 		if err != nil {
-			return 0, invalidMedia("mp3: truncated frame header")
+			return 0, readError(err, "mp3: truncated frame header")
 		}
 		h, ok := parseMP3FrameHeader(header)
 		if !ok {
 			return 0, invalidMedia("mp3: invalid frame header")
 		}
-		if h.bitRate != first.bitRate || h.layer != first.layer || h.sampleRate != first.sampleRate {
+		if cbr != nil && (h.bitRate != cbr.bitRate || h.layer != cbr.layer || h.sampleRate != cbr.sampleRate) {
 			return 0, unsupportedFormat("mp3: variable bitrate without Xing/VBRI header")
 		}
-		if int64(h.frameLen) > audioEnd-pos {
+		if int64(h.frameLen) > end-pos {
 			return 0, invalidMedia("mp3: truncated frame at offset %d", pos)
 		}
 		if _, err := br.Discard(h.frameLen); err != nil {
-			return 0, invalidMedia("mp3: truncated frame at offset %d", pos)
+			return 0, readError(err, "mp3: truncated frame at offset %d", pos)
 		}
 		pos += int64(h.frameLen)
 		count++

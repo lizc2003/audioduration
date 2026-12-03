@@ -142,3 +142,69 @@ func TestMp3ManyCBRFrames(t *testing.T) {
 		t.Fatalf("duration = %v, want %v", d, want)
 	}
 }
+
+func makeMP3XingFrame(totalFrames uint32) []byte {
+	frame := makeMP3Frame(9)
+	const xingOffset = 4 + 32 // MPEG-1 Layer III stereo side info
+	copy(frame[xingOffset:], "Xing")
+	binary.BigEndian.PutUint32(frame[xingOffset+4:], 0x1) // frame count only
+	binary.BigEndian.PutUint32(frame[xingOffset+8:], totalFrames)
+	return frame
+}
+
+func TestMp3XingFrameCountMismatchWithBytes(t *testing.T) {
+	data, err := os.ReadFile("samples/sample_vbr.mp3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := bytes.Index(data[45:], []byte("Info"))
+	if idx < 0 {
+		t.Fatal("Info header not found")
+	}
+	idx += 45
+	// Keep the original bytes field, which matches the file length, but lie
+	// about the frame count.
+	binary.BigEndian.PutUint32(data[idx+8:idx+12], 1)
+
+	if _, err := Mp3(bytes.NewReader(data)); !errors.Is(err, ErrInconsistentDuration) {
+		t.Fatalf("error = %v, want ErrInconsistentDuration", err)
+	}
+}
+
+func TestMp3VBRWithoutByteCount(t *testing.T) {
+	const frames = 100
+	stream := makeMP3XingFrame(frames)
+	for i := 0; i < frames; i++ {
+		if i%2 == 0 {
+			stream = append(stream, makeMP3Frame(5)...) // 64 kbps
+		} else {
+			stream = append(stream, makeMP3Frame(9)...) // 128 kbps
+		}
+	}
+
+	d, err := Mp3(bytes.NewReader(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := float64(frames) * 1152 / 44100
+	if math.Abs(d-want) > 1e-9 {
+		t.Fatalf("duration = %v, want %v", d, want)
+	}
+}
+
+func TestMp3ScanAcrossBufferBoundary(t *testing.T) {
+	const chunk = 64 * 1024
+	for _, offset := range []int{chunk - 3, chunk - 2, chunk - 1} {
+		stream := make([]byte, offset)
+		stream = append(stream, makeMP3Frame(9)...)
+
+		d, err := Mp3(bytes.NewReader(stream))
+		if err != nil {
+			t.Fatalf("offset %d: %v", offset, err)
+		}
+		want := 1152.0 / 44100
+		if math.Abs(d-want) > 1e-9 {
+			t.Fatalf("offset %d: duration = %v, want %v", offset, d, want)
+		}
+	}
+}

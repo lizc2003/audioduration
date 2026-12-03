@@ -1,6 +1,7 @@
 package audioduration
 
 import (
+	"errors"
 	"io"
 )
 
@@ -54,11 +55,14 @@ func Detect(file io.ReadSeeker) (typ int, err error) {
 		}
 		offset := parseID3v2Length(head[:10])
 		if _, err := file.Seek(int64(10)+offset, io.SeekStart); err != nil {
-			return 0, ErrUnsupportedFormat
+			return 0, err
 		}
 		var sync [2]byte
 		if _, err := io.ReadFull(file, sync[:]); err != nil {
-			return 0, ErrUnsupportedFormat
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return 0, ErrUnsupportedFormat
+			}
+			return 0, err
 		}
 		return detectMPEGFrame(sync[:])
 	}

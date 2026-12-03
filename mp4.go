@@ -217,8 +217,8 @@ func readMdiaInfo(r io.ReadSeeker, end int64) (isAudio bool, ts, dur uint64, has
 				return
 			}
 			var b [12]byte
-			if _, e := io.ReadFull(r, b[:]); e != nil {
-				err = invalidMedia("mp4: truncated hdlr box")
+			if e := readFull(r, b[:], "mp4: truncated hdlr box"); e != nil {
+				err = e
 				return
 			}
 			if string(b[8:12]) == "soun" {
@@ -245,8 +245,8 @@ func parseMdhd(r io.ReadSeeker, content uint64) (uint64, uint64, error) {
 		return 0, 0, invalidMedia("mp4: mdhd box is too short")
 	}
 	var b4 [4]byte
-	if _, err := io.ReadFull(r, b4[:]); err != nil {
-		return 0, 0, invalidMedia("mp4: truncated mdhd box")
+	if err := readFull(r, b4[:], "mp4: truncated mdhd box"); err != nil {
+		return 0, 0, err
 	}
 	version := b4[0]
 	if version > 1 {
@@ -261,13 +261,13 @@ func parseMdhd(r io.ReadSeeker, content uint64) (uint64, uint64, error) {
 		if err := skip(r, 16); err != nil {
 			return 0, 0, err
 		}
-		if _, err := io.ReadFull(r, b4[:]); err != nil {
-			return 0, 0, invalidMedia("mp4: truncated mdhd box")
+		if err := readFull(r, b4[:], "mp4: truncated mdhd box"); err != nil {
+			return 0, 0, err
 		}
 		ts := uint64(binary.BigEndian.Uint32(b4[:]))
 		var b8 [8]byte
-		if _, err := io.ReadFull(r, b8[:]); err != nil {
-			return 0, 0, invalidMedia("mp4: truncated mdhd box")
+		if err := readFull(r, b8[:], "mp4: truncated mdhd box"); err != nil {
+			return 0, 0, err
 		}
 		return ts, binary.BigEndian.Uint64(b8[:]), nil
 	}
@@ -279,12 +279,12 @@ func parseMdhd(r io.ReadSeeker, content uint64) (uint64, uint64, error) {
 	if err := skip(r, 8); err != nil {
 		return 0, 0, err
 	}
-	if _, err := io.ReadFull(r, b4[:]); err != nil {
-		return 0, 0, invalidMedia("mp4: truncated mdhd box")
+	if err := readFull(r, b4[:], "mp4: truncated mdhd box"); err != nil {
+		return 0, 0, err
 	}
 	ts := uint64(binary.BigEndian.Uint32(b4[:]))
-	if _, err := io.ReadFull(r, b4[:]); err != nil {
-		return 0, 0, invalidMedia("mp4: truncated mdhd box")
+	if err := readFull(r, b4[:], "mp4: truncated mdhd box"); err != nil {
+		return 0, 0, err
 	}
 	return ts, uint64(binary.BigEndian.Uint32(b4[:])), nil
 }
@@ -314,15 +314,15 @@ func readElst(r io.ReadSeeker, end int64) (uint64, bool, error) {
 				return 0, false, err
 			}
 			var b4 [4]byte
-			if _, err := io.ReadFull(r, b4[:]); err != nil {
-				return 0, false, invalidMedia("mp4: truncated elst box")
+			if err := readFull(r, b4[:], "mp4: truncated elst box"); err != nil {
+				return 0, false, err
 			}
 			version := b4[0]
 			if version > 1 {
 				return 0, false, invalidMedia("mp4: unsupported elst version %d", version)
 			}
-			if _, err := io.ReadFull(r, b4[:]); err != nil {
-				return 0, false, invalidMedia("mp4: truncated elst box")
+			if err := readFull(r, b4[:], "mp4: truncated elst box"); err != nil {
+				return 0, false, err
 			}
 			entryCount := binary.BigEndian.Uint32(b4[:])
 			entrySize := int64(12)
@@ -339,25 +339,25 @@ func readElst(r io.ReadSeeker, end int64) (uint64, bool, error) {
 				var segDur uint64
 				if version == 1 {
 					var b8 [8]byte
-					if _, err := io.ReadFull(r, b8[:]); err != nil {
-						return 0, false, invalidMedia("mp4: truncated elst entry")
+					if err := readFull(r, b8[:], "mp4: truncated elst entry"); err != nil {
+						return 0, false, err
 					}
 					segDur = binary.BigEndian.Uint64(b8[:])
-					if _, err := io.ReadFull(r, b8[:]); err != nil {
-						return 0, false, invalidMedia("mp4: truncated elst entry")
+					if err := readFull(r, b8[:], "mp4: truncated elst entry"); err != nil {
+						return 0, false, err
 					}
 				} else {
-					if _, err := io.ReadFull(r, b4[:]); err != nil {
-						return 0, false, invalidMedia("mp4: truncated elst entry")
+					if err := readFull(r, b4[:], "mp4: truncated elst entry"); err != nil {
+						return 0, false, err
 					}
 					segDur = uint64(binary.BigEndian.Uint32(b4[:]))
-					if _, err := io.ReadFull(r, b4[:]); err != nil {
-						return 0, false, invalidMedia("mp4: truncated elst entry")
+					if err := readFull(r, b4[:], "mp4: truncated elst entry"); err != nil {
+						return 0, false, err
 					}
 				}
 				var rate [4]byte
-				if _, err := io.ReadFull(r, rate[:]); err != nil {
-					return 0, false, invalidMedia("mp4: truncated elst entry")
+				if err := readFull(r, rate[:], "mp4: truncated elst entry"); err != nil {
+					return 0, false, err
 				}
 				// media_rate is 16.16 fixed point; only normal playback counts.
 				if binary.BigEndian.Uint32(rate[:]) == 0x00010000 {
@@ -385,8 +385,8 @@ func parseMvhd(r io.ReadSeeker, content uint64) (uint64, uint64, error) {
 		return 0, 0, invalidMedia("mp4: mvhd box is too short")
 	}
 	var b4 [4]byte
-	if _, err := io.ReadFull(r, b4[:]); err != nil {
-		return 0, 0, invalidMedia("mp4: truncated mvhd box")
+	if err := readFull(r, b4[:], "mp4: truncated mvhd box"); err != nil {
+		return 0, 0, err
 	}
 	version := b4[0]
 	if version > 1 {
@@ -399,13 +399,13 @@ func parseMvhd(r io.ReadSeeker, content uint64) (uint64, uint64, error) {
 		if err := skip(r, 16); err != nil {
 			return 0, 0, err
 		}
-		if _, err := io.ReadFull(r, b4[:]); err != nil {
-			return 0, 0, invalidMedia("mp4: truncated mvhd box")
+		if err := readFull(r, b4[:], "mp4: truncated mvhd box"); err != nil {
+			return 0, 0, err
 		}
 		ts := uint64(binary.BigEndian.Uint32(b4[:]))
 		var b8 [8]byte
-		if _, err := io.ReadFull(r, b8[:]); err != nil {
-			return 0, 0, invalidMedia("mp4: truncated mvhd box")
+		if err := readFull(r, b8[:], "mp4: truncated mvhd box"); err != nil {
+			return 0, 0, err
 		}
 		return ts, binary.BigEndian.Uint64(b8[:]), nil
 	}
@@ -415,12 +415,12 @@ func parseMvhd(r io.ReadSeeker, content uint64) (uint64, uint64, error) {
 	if err := skip(r, 8); err != nil {
 		return 0, 0, err
 	}
-	if _, err := io.ReadFull(r, b4[:]); err != nil {
-		return 0, 0, invalidMedia("mp4: truncated mvhd box")
+	if err := readFull(r, b4[:], "mp4: truncated mvhd box"); err != nil {
+		return 0, 0, err
 	}
 	ts := uint64(binary.BigEndian.Uint32(b4[:]))
-	if _, err := io.ReadFull(r, b4[:]); err != nil {
-		return 0, 0, invalidMedia("mp4: truncated mvhd box")
+	if err := readFull(r, b4[:], "mp4: truncated mvhd box"); err != nil {
+		return 0, 0, err
 	}
 	return ts, uint64(binary.BigEndian.Uint32(b4[:])), nil
 }
@@ -437,15 +437,15 @@ func readAtomHeader(r io.ReadSeeker, parentEnd int64) (string, uint64, uint64, e
 		return "", 0, 0, invalidMedia("mp4: atom starts past parent end")
 	}
 	var b8 [8]byte
-	if _, err := io.ReadFull(r, b8[:]); err != nil {
-		return "", 0, 0, invalidMedia("mp4: truncated atom header")
+	if err := readFull(r, b8[:], "mp4: truncated atom header"); err != nil {
+		return "", 0, 0, err
 	}
 	size := uint64(binary.BigEndian.Uint32(b8[0:4]))
 	typ := string(b8[4:8])
 	headerLen := uint64(8)
 	if size == 1 {
-		if _, err := io.ReadFull(r, b8[:]); err != nil {
-			return "", 0, 0, invalidMedia("mp4: truncated 64-bit atom size")
+		if err := readFull(r, b8[:], "mp4: truncated 64-bit atom size"); err != nil {
+			return "", 0, 0, err
 		}
 		size = binary.BigEndian.Uint64(b8[:])
 		headerLen = 16

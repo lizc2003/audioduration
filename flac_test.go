@@ -60,3 +60,11 @@ func TestFLACInvalidFacts(t *testing.T) {
 		}
 	}
 }
+
+func TestFLACTruncatedStreamInfo(t *testing.T) {
+	data := makeFLAC(0, 40, 44100, 88200)
+	data = data[:len(data)-6]
+	if _, err := FLAC(bytes.NewReader(data)); !errors.Is(err, ErrInvalidMedia) {
+		t.Fatalf("error = %v, want ErrInvalidMedia", err)
+	}
+}

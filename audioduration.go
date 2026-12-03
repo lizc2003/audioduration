@@ -35,6 +35,24 @@ func unsupportedFormat(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrUnsupportedFormat}, args...)...)
 }
 
+// readError classifies a read failure: EOF from a truncated file is a media
+// error, while any other reader failure is passed through unchanged.
+func readError(err error, format string, args ...any) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return invalidMedia(format, args...)
+	}
+	return err
+}
+
+// readFull reads exactly len(buf) bytes and classifies truncation as a media
+// error while passing other reader failures through.
+func readFull(r io.Reader, buf []byte, format string, args ...any) error {
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return readError(err, format, args...)
+	}
+	return nil
+}
+
 func inconsistentDuration(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInconsistentDuration}, args...)...)
 }

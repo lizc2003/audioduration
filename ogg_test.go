@@ -122,3 +122,22 @@ func TestOggMultipleSerial(t *testing.T) {
 		t.Fatalf("error = %v, want ErrUnsupportedFormat", err)
 	}
 }
+
+func TestOggMissingEOSGranule(t *testing.T) {
+	data, err := os.ReadFile("samples/sample.opus")
+	if err != nil {
+		t.Fatal(err)
+	}
+	starts := oggPageStarts(data)
+	if len(starts) == 0 {
+		t.Fatal("expected pages")
+	}
+	last := starts[len(starts)-1]
+	for i := last + 6; i < last+14; i++ {
+		data[i] = 0xff
+	}
+
+	if _, err := Ogg(bytes.NewReader(data)); !errors.Is(err, ErrInvalidMedia) {
+		t.Fatalf("error = %v, want ErrInvalidMedia", err)
+	}
+}

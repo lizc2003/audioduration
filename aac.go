@@ -57,8 +57,8 @@ func AAC(r io.ReadSeeker) (float64, error) {
 			return 0, err
 		}
 		var hdr [7]byte
-		if _, err := io.ReadFull(r, hdr[:]); err != nil {
-			return 0, invalidMedia("aac: truncated ADTS header")
+		if err := readFull(r, hdr[:], "aac: truncated ADTS header"); err != nil {
+			return 0, err
 		}
 		if hdr[0] != 0xFF || hdr[1]&0xF0 != 0xF0 || (hdr[1]>>1)&0x03 != 0 {
 			return 0, invalidMedia("aac: lost ADTS sync")
@@ -119,8 +119,8 @@ func findADTSFrame(r io.ReadSeeker, start, end int64) (int64, error) {
 		if end-pos < n {
 			n = end - pos
 		}
-		if _, err := io.ReadFull(r, buf[carryN:carryN+int(n)]); err != nil {
-			return 0, invalidMedia("aac: truncated sync scan")
+		if err := readFull(r, buf[carryN:carryN+int(n)], "aac: truncated sync scan"); err != nil {
+			return 0, err
 		}
 		data := buf[:carryN+int(n)]
 		base := pos - int64(carryN)
