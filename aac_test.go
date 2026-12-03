@@ -48,6 +48,15 @@ func TestAACWithID3(t *testing.T) {
 	}
 }
 
+func TestAACSyncAcrossBufferBoundary(t *testing.T) {
+	stream := make([]byte, 64*1024-1)
+	stream = append(stream, adtsFrame(4, 17)...)
+	d, err := AAC(bytes.NewReader(stream))
+	if err != nil || math.Abs(d-1024.0/44100) > 1e-9 {
+		t.Fatalf("duration = (%v, %v), want (%v, nil)", d, err, 1024.0/44100)
+	}
+}
+
 func TestAACInvalidFrameLength(t *testing.T) {
 	frame := adtsFrame(4, 100)
 	frame = frame[:20]

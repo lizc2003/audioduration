@@ -1,6 +1,7 @@
 package audioduration
 
 import (
+	"bufio"
 	"io"
 )
 
@@ -42,23 +43,24 @@ func AAC(r io.ReadSeeker) (float64, error) {
 		16000, 12000, 11025, 8000, 7350,
 	}
 
-	pos, err := findADTSFrame(r, start, fileSize)
+	if _, err := r.Seek(start, io.SeekStart); err != nil {
+		return 0, err
+	}
+	br := bufio.NewReaderSize(io.LimitReader(r, fileSize-start), 64*1024)
+	pos, err := findADTSFrame(br, start, fileSize)
 	if err != nil {
 		return 0, err
 	}
 
 	sampleRate := 0
-	totalFrame := 0
+	var totalBlocks uint64
 	for pos < fileSize {
 		if fileSize-pos < 7 {
 			return 0, invalidMedia("aac: truncated ADTS header")
 		}
-		if _, err := r.Seek(pos, io.SeekStart); err != nil {
-			return 0, err
-		}
-		var hdr [7]byte
-		if err := readFull(r, hdr[:], "aac: truncated ADTS header"); err != nil {
-			return 0, err
+		hdr, err := br.Peek(7)
+		if err != nil {
+			return 0, readError(err, "aac: truncated ADTS header")
 		}
 		if hdr[0] != 0xFF || hdr[1]&0xF0 != 0xF0 || (hdr[1]>>1)&0x03 != 0 {
 			return 0, invalidMedia("aac: lost ADTS sync")
@@ -89,50 +91,37 @@ func AAC(r io.ReadSeeker) (float64, error) {
 		}
 
 		// number_of_raw_data_blocks_in_frame (2 bits) at hdr[6] low 2 bits
-		nrdb := int(hdr[6] & 0x03)
-		totalFrame += 1 + nrdb
+		totalBlocks += 1 + uint64(hdr[6]&0x03)
+		if _, err := br.Discard(frameLen); err != nil {
+			return 0, readError(err, "aac: truncated ADTS frame")
+		}
 		pos += int64(frameLen)
 	}
 
-	if totalFrame == 0 || sampleRate == 0 {
+	if totalBlocks == 0 || sampleRate == 0 {
 		return 0, invalidMedia("aac: no frames found")
 	}
-	return checked(float64(totalFrame)*1024/float64(sampleRate), nil)
+	return checked(float64(totalBlocks)*1024/float64(sampleRate), nil)
 }
 
 // findADTSFrame advances the reader to the first ADTS sync word.
-func findADTSFrame(r io.ReadSeeker, start, end int64) (int64, error) {
-	if start >= end {
-		return 0, invalidMedia("aac: no audio data")
-	}
-	if _, err := r.Seek(start, io.SeekStart); err != nil {
-		return 0, err
-	}
-
-	const chunkSize = 64*1024 - 1
-	buf := make([]byte, 64*1024)
-	carryN := 0
-	pos := start
-
-	for pos < end {
-		n := int64(chunkSize)
-		if end-pos < n {
-			n = end - pos
+func findADTSFrame(br *bufio.Reader, start, end int64) (int64, error) {
+	for pos := start; end-pos >= 2; {
+		n := int(min(int64(br.Size()), end-pos))
+		data, err := br.Peek(n)
+		if err != nil {
+			return 0, readError(err, "aac: truncated sync scan")
 		}
-		if err := readFull(r, buf[carryN:carryN+int(n)], "aac: truncated sync scan"); err != nil {
-			return 0, err
-		}
-		data := buf[:carryN+int(n)]
-		base := pos - int64(carryN)
 		for i := 0; i+1 < len(data); i++ {
 			if data[i] == 0xFF && data[i+1]&0xF0 == 0xF0 {
-				return base + int64(i), nil
+				br.Discard(i) // Already buffered.
+				return pos + int64(i), nil
 			}
 		}
 
-		carryN = 1
-		buf[0] = data[len(data)-1]
-		pos += n
+		// Keep the last byte so a sync word can cross the buffer boundary.
+		br.Discard(n - 1)
+		pos += int64(n - 1)
 	}
 	return 0, invalidMedia("aac: no ADTS sync found")
 }

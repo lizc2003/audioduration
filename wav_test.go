@@ -123,25 +123,74 @@ func TestWavPCMByteRateMismatch(t *testing.T) {
 	}
 }
 
-func TestWavExtensiblePCM(t *testing.T) {
-	format := wavFmtPayload(0xfffe, 48000, 288000, 6)
-	binary.LittleEndian.PutUint16(format[2:4], 2) // stereo
-	binary.LittleEndian.PutUint16(format[14:16], 24)
-	format = append(format, 22, 0, 24, 0, 3, 0, 0, 0)
-	format = append(format, "\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"...)
-	data := wavChunk("data", make([]byte, 2880))
+func TestWavFixedWidthFormats(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		tag        uint16
+		bits       uint16
+		extensible bool
+		validBits  uint16
+	}{
+		{"PCM", 1, 24, false, 0},
+		{"PCM rounded sample width", 1, 12, false, 0},
+		{"extensible PCM", 1, 24, true, 20},
+		{"IEEE float", 3, 32, false, 0},
+		{"extensible IEEE float", 3, 64, true, 64},
+		{"A-law", 6, 8, false, 0},
+		{"mu-law", 7, 8, false, 0},
+		{"extensible A-law", 6, 8, true, 8},
+		{"extensible mu-law", 7, 8, true, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const sampleRate = 48000
+			const channels = 2
+			const frames = 24
+			blockAlign := channels * ((tc.bits + 7) / 8)
+			byteRate := uint32(blockAlign) * sampleRate
+			format := wavFmtPayload(tc.tag, sampleRate, byteRate, blockAlign)
+			binary.LittleEndian.PutUint16(format[2:4], channels)
+			binary.LittleEndian.PutUint16(format[14:16], tc.bits)
+			if tc.extensible {
+				binary.LittleEndian.PutUint16(format[:2], 0xfffe)
+				format = append(format, 22, 0, 0, 0, 3, 0, 0, 0)
+				format = binary.LittleEndian.AppendUint32(format, uint32(tc.tag))
+				format = append(format, "\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"...)
+				binary.LittleEndian.PutUint16(format[18:20], tc.validBits)
+			}
 
-	body := append([]byte("WAVE"), wavChunk("fmt ", format)...)
-	wav := wavWithBody("RIFF", append(body, data...))
-	if d, err := Wav(bytes.NewReader(wav)); err != nil || math.Abs(d-0.01) > 1e-9 {
-		t.Fatalf("duration = (%v, %v), want (0.01, nil)", d, err)
-	}
+			data := wavChunk("data", make([]byte, frames*int(blockAlign)))
+			readDuration := func(format []byte) (float64, error) {
+				body := append([]byte("WAVE"), wavChunk("fmt ", format)...)
+				return Duration(bytes.NewReader(wavWithBody("RIFF", append(body, data...))), TypeWav)
+			}
+			const want = float64(frames) / sampleRate
+			if d, err := readDuration(format); err != nil || math.Abs(d-want) > 1e-9 {
+				t.Fatalf("duration = (%v, %v), want (%v, nil)", d, err, want)
+			}
 
-	binary.LittleEndian.PutUint32(format[8:12], 2880000)
-	body = append([]byte("WAVE"), wavChunk("fmt ", format)...)
-	wav = wavWithBody("RIFF", append(body, data...))
-	if _, err := Wav(bytes.NewReader(wav)); !errors.Is(err, ErrInvalidMedia) {
-		t.Fatalf("inconsistent byte rate error = %v, want ErrInvalidMedia", err)
+			invalid := bytes.Clone(format)
+			binary.LittleEndian.PutUint32(invalid[8:12], byteRate*2)
+			if _, err := readDuration(invalid); !errors.Is(err, ErrInvalidMedia) {
+				t.Fatalf("inconsistent byte rate error = %v, want ErrInvalidMedia", err)
+			}
+			binary.LittleEndian.PutUint16(invalid[12:14], blockAlign*2)
+			if _, err := readDuration(invalid); !errors.Is(err, ErrInvalidMedia) {
+				t.Fatalf("inconsistent block alignment error = %v, want ErrInvalidMedia", err)
+			}
+
+			if tc.extensible {
+				copy(invalid, format)
+				binary.LittleEndian.PutUint16(invalid[18:20], tc.bits+1)
+				if _, err := readDuration(invalid); !errors.Is(err, ErrInvalidMedia) {
+					t.Fatalf("invalid precision error = %v, want ErrInvalidMedia", err)
+				}
+				binary.LittleEndian.PutUint16(invalid[18:20], tc.bits-1)
+				binary.LittleEndian.PutUint16(invalid[14:16], tc.bits-1)
+				if _, err := readDuration(invalid); !errors.Is(err, ErrInvalidMedia) {
+					t.Fatalf("unaligned container width error = %v, want ErrInvalidMedia", err)
+				}
+			}
+		})
 	}
 }
 

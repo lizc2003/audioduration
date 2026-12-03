@@ -3,7 +3,9 @@ package audioduration
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"io"
+	"unicode/utf8"
 )
 
 type mp3Hdr uint32
@@ -310,6 +312,19 @@ func findMP3Frame(r io.ReadSeeker, start, end int64) (int64, mp3FrameHeader, err
 		return 0, mp3FrameHeader{}, err
 	}
 
+	if end-start >= 4 {
+		var header [4]byte
+		if err := readFull(r, header[:], "mp3: truncated frame scan"); err != nil {
+			return 0, mp3FrameHeader{}, err
+		}
+		if h, ok := parseMP3FrameHeader(header[:]); ok {
+			return start, h, nil
+		}
+		if _, err := r.Seek(start, io.SeekStart); err != nil {
+			return 0, mp3FrameHeader{}, err
+		}
+	}
+
 	const chunkSize = 64*1024 - 3
 	buf := make([]byte, 64*1024)
 	var carry [3]byte
@@ -349,60 +364,176 @@ func findMP3Frame(r io.ReadSeeker, start, end int64) (int64, mp3FrameHeader, err
 	return 0, mp3FrameHeader{}, invalidMedia("mp3: no valid frame found")
 }
 
-// mp3APEv2Start returns the start of an APEv2 tag ending at end, if present.
-func mp3APEv2Start(r io.ReadSeeker, start, end int64) (int64, error) {
-	const (
-		tagBlockSize = 32
-		hasHeader    = 1 << 31
-		lacksFooter  = 1 << 30
-		isHeader     = 1 << 29
-	)
-	if end-start < tagBlockSize {
+const (
+	id3v1TagSize   = 128
+	apev2BlockSize = 32
+	apev2HasHeader = 1 << 31
+	apev2IsHeader  = 1 << 29
+)
+
+func mp3AudioEnd(r io.ReadSeeker, start, end int64) (int64, error) {
+	var tail [id3v1TagSize]byte
+	n := int(min(int64(len(tail)), end-start))
+	if n < apev2BlockSize {
 		return end, nil
 	}
-	if _, err := r.Seek(end-tagBlockSize, io.SeekStart); err != nil {
+	if _, err := r.Seek(end-int64(n), io.SeekStart); err != nil {
 		return 0, err
 	}
-	var footer [tagBlockSize]byte
-	if err := readFull(r, footer[:], "mp3: truncated APEv2 footer"); err != nil {
+	if err := readFull(r, tail[:n], "mp3: truncated tail"); err != nil {
 		return 0, err
 	}
-	if string(footer[:8]) != "APETAGEX" || binary.LittleEndian.Uint32(footer[8:12]) != 2000 {
+
+	footer := tail[n-apev2BlockSize : n]
+	size, hasAPEv2 := apev2TagSize(footer)
+	hasID3v1 := n == id3v1TagSize && string(tail[:3]) == "TAG"
+	// A footer inside an ID3v1 block belongs to that block. An APEv2
+	// tag extending before the TAG marker can contain it in a valid item.
+	if hasAPEv2 && (!hasID3v1 || size > id3v1TagSize) {
+		tagStart, err := validateMP3APEv2(r, start, end, size, footer)
+		if !hasID3v1 || !errors.Is(err, ErrInvalidMedia) {
+			return tagStart, err
+		}
+	}
+	if !hasID3v1 {
 		return end, nil
 	}
 
-	flags := binary.LittleEndian.Uint32(footer[20:24])
-	if flags&(lacksFooter|isHeader) != 0 {
-		return 0, invalidMedia("mp3: invalid APEv2 footer")
+	end -= id3v1TagSize
+	if end-start < apev2BlockSize {
+		return end, nil
 	}
-	// The stored size includes the footer but excludes the optional header.
+	if _, err := r.Seek(end-apev2BlockSize, io.SeekStart); err != nil {
+		return 0, err
+	}
+	if err := readFull(r, footer, "mp3: truncated APEv2 footer"); err != nil {
+		return 0, err
+	}
+	size, hasAPEv2 = apev2TagSize(footer)
+	if !hasAPEv2 {
+		return end, nil
+	}
+	return validateMP3APEv2(r, start, end, size, footer)
+}
+
+func apev2TagSize(footer []byte) (int64, bool) {
+	if string(footer[:8]) != "APETAGEX" || binary.LittleEndian.Uint32(footer[8:12]) != 2000 {
+		return 0, false
+	}
+	// The stored size includes the footer and excludes the optional header.
 	size := int64(binary.LittleEndian.Uint32(footer[12:16]))
-	if size < tagBlockSize {
+	if binary.LittleEndian.Uint32(footer[20:24])&apev2HasHeader != 0 {
+		size += apev2BlockSize
+	}
+	return size, true
+}
+
+func validateMP3APEv2(r io.ReadSeeker, start, end, size int64, footer []byte) (int64, error) {
+	flags := binary.LittleEndian.Uint32(footer[20:24])
+	if flags&^(apev2HasHeader|1) != 0 || binary.LittleEndian.Uint64(footer[24:32]) != 0 {
+		return 0, invalidMedia("mp3: invalid APEv2 footer flags or reserved bytes")
+	}
+	itemsSize := int64(binary.LittleEndian.Uint32(footer[12:16])) - apev2BlockSize
+	if itemsSize < 0 || size > end-start {
 		return 0, invalidMedia("mp3: invalid APEv2 tag size")
 	}
-	if flags&hasHeader != 0 {
-		size += tagBlockSize
-	}
-	if size > end-start {
-		return 0, invalidMedia("mp3: APEv2 tag exceeds audio bounds")
+	itemCount := binary.LittleEndian.Uint32(footer[16:20])
+	// Each item needs an 8-byte header and at least 3 bytes for its key and NUL.
+	if (itemCount == 0 && itemsSize != 0) || int64(itemCount) > itemsSize/11 {
+		return 0, invalidMedia("mp3: APEv2 item count does not fit tag size")
 	}
 
 	tagStart := end - size
-	if flags&hasHeader != 0 {
-		if _, err := r.Seek(tagStart, io.SeekStart); err != nil {
-			return 0, err
-		}
-		var header [tagBlockSize]byte
+	if itemCount == 0 && flags&apev2HasHeader == 0 {
+		return tagStart, nil
+	}
+	if _, err := r.Seek(tagStart, io.SeekStart); err != nil {
+		return 0, err
+	}
+	if flags&apev2HasHeader != 0 {
+		var header, expectedHeader [apev2BlockSize]byte
 		if err := readFull(r, header[:], "mp3: truncated APEv2 header"); err != nil {
 			return 0, err
 		}
-		expectedHeader := footer
-		binary.LittleEndian.PutUint32(expectedHeader[20:24], flags|isHeader)
+		copy(expectedHeader[:], footer)
+		binary.LittleEndian.PutUint32(expectedHeader[20:24], flags|apev2IsHeader)
 		if header != expectedHeader {
 			return 0, invalidMedia("mp3: APEv2 header does not match footer")
 		}
 	}
+	if itemCount > 0 {
+		if err := validateAPEv2Items(r, itemsSize, itemCount); err != nil {
+			return 0, err
+		}
+	}
 	return tagStart, nil
+}
+
+func validateAPEv2Items(r io.Reader, remaining int64, count uint32) error {
+	const (
+		itemFlagMask = 0x7 // Read-only bit and two type bits.
+		itemTypeMask = 0x6
+		binaryItem   = 0x2
+		reservedItem = 0x6
+	)
+	br := bufio.NewReader(io.LimitReader(r, remaining))
+	var item [8]byte
+	for i := uint32(0); i < count; i++ {
+		if err := readFull(br, item[:], "mp3: truncated APEv2 item header"); err != nil {
+			return err
+		}
+		valueSize := int64(binary.LittleEndian.Uint32(item[:4]))
+		flags := binary.LittleEndian.Uint32(item[4:8])
+		if flags&^itemFlagMask != 0 || flags&itemTypeMask == reservedItem {
+			return invalidMedia("mp3: invalid APEv2 item flags")
+		}
+
+		key, err := br.ReadSlice(0)
+		if err == bufio.ErrBufferFull {
+			return invalidMedia("mp3: APEv2 item key is too long")
+		}
+		if err != nil {
+			return readError(err, "mp3: unterminated APEv2 item key")
+		}
+		remaining -= int64(len(item) + len(key))
+		key = key[:len(key)-1]
+		if len(key) < 2 || len(key) > 255 {
+			return invalidMedia("mp3: invalid APEv2 item key length")
+		}
+		for _, c := range key {
+			if c < 0x20 || c > 0x7e {
+				return invalidMedia("mp3: invalid APEv2 item key")
+			}
+		}
+		switch string(key) {
+		case "ID3", "TAG", "OggS", "MP+":
+			return invalidMedia("mp3: reserved APEv2 item key")
+		}
+		if valueSize > remaining {
+			return invalidMedia("mp3: APEv2 item value exceeds tag size")
+		}
+		if flags&itemTypeMask == binaryItem {
+			return unsupportedFormat("mp3: APEv2 binary items are not supported")
+		}
+
+		// Text and external references are UTF-8. Validate them in place so
+		// arbitrary binary data cannot be skipped as textual metadata.
+		for unread := valueSize; unread > 0; {
+			c, width, err := br.ReadRune()
+			if err != nil {
+				return readError(err, "mp3: truncated APEv2 item value")
+			}
+			if (c == utf8.RuneError && width == 1) || int64(width) > unread {
+				return invalidMedia("mp3: invalid UTF-8 in APEv2 item value")
+			}
+			unread -= int64(width)
+		}
+		remaining -= valueSize
+	}
+	if remaining != 0 {
+		return invalidMedia("mp3: APEv2 items do not fill tag")
+	}
+	return nil
 }
 
 // Mp3 Calculate mp3 files duration.
@@ -428,27 +559,9 @@ func Mp3(r io.ReadSeeker) (float64, error) {
 		}
 	}
 
-	// Check for an APEv2 footer before probing for ID3v1 so text in the
-	// APEv2 tag cannot be mistaken for ID3v1. When both tags are present,
-	// APEv2 precedes the final 128-byte ID3v1 block.
-	audioEnd, err := mp3APEv2Start(r, audioStart, fileSize)
+	audioEnd, err := mp3AudioEnd(r, audioStart, fileSize)
 	if err != nil {
 		return 0, err
-	}
-	if audioEnd == fileSize && fileSize-audioStart >= 128 {
-		if _, err := r.Seek(fileSize-128, io.SeekStart); err != nil {
-			return 0, err
-		}
-		var tag [3]byte
-		if err := readFull(r, tag[:], "mp3: truncated ID3v1 tag"); err != nil {
-			return 0, err
-		}
-		if string(tag[:]) == "TAG" {
-			audioEnd, err = mp3APEv2Start(r, audioStart, fileSize-128)
-			if err != nil {
-				return 0, err
-			}
-		}
 	}
 	if audioEnd <= audioStart {
 		return 0, invalidMedia("mp3: no audio data")
@@ -567,7 +680,7 @@ func walkMP3Frames(r io.ReadSeeker, start, end int64, cbr *mp3FrameHeader) (uint
 		return 0, err
 	}
 
-	br := bufio.NewReaderSize(r, 64*1024)
+	br := bufio.NewReaderSize(io.LimitReader(r, end-start), 64*1024)
 	var count uint64
 	for pos := start; pos < end; {
 		if end-pos < 4 {

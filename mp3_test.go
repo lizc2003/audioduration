@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -77,6 +78,24 @@ func TestMp3ID3v1Tail(t *testing.T) {
 	}
 }
 
+func apev2TestItem(key, value string, flags uint32) []byte {
+	item := binary.LittleEndian.AppendUint32(nil, uint32(len(value)))
+	item = binary.LittleEndian.AppendUint32(item, flags)
+	item = append(item, key...)
+	item = append(item, 0)
+	return append(item, value...)
+}
+
+func apev2TestFooter(bodySize int, count, flags uint32) [32]byte {
+	var footer [32]byte
+	copy(footer[:8], "APETAGEX")
+	binary.LittleEndian.PutUint32(footer[8:12], 2000)
+	binary.LittleEndian.PutUint32(footer[12:16], uint32(bodySize+len(footer)))
+	binary.LittleEndian.PutUint32(footer[16:20], count)
+	binary.LittleEndian.PutUint32(footer[20:24], flags)
+	return footer
+}
+
 func TestMp3APEv2Tail(t *testing.T) {
 	data, err := os.ReadFile("samples/sample_vbr.mp3")
 	if err != nil {
@@ -88,16 +107,8 @@ func TestMp3APEv2Tail(t *testing.T) {
 	}
 
 	// Place "TAG" exactly 128 bytes from the end of the APEv2 tag.
-	value := append([]byte("Comment with TAG"), bytes.Repeat([]byte{'x'}, 93)...)
-	item := binary.LittleEndian.AppendUint32(nil, uint32(len(value)))
-	item = binary.LittleEndian.AppendUint32(item, 0) // text item
-	item = append(item, "Comment\x00"...)
-	item = append(item, value...)
-	var footer [32]byte
-	copy(footer[:8], "APETAGEX")
-	binary.LittleEndian.PutUint32(footer[8:12], 2000)
-	binary.LittleEndian.PutUint32(footer[12:16], uint32(len(item)+len(footer)))
-	binary.LittleEndian.PutUint32(footer[16:20], 1)
+	item := apev2TestItem("Comment", "Comment with TAG"+strings.Repeat("x", 93), 0)
+	footer := apev2TestFooter(len(item), 1, 0)
 
 	t.Run("footer only", func(t *testing.T) {
 		tagged := append(bytes.Clone(data), item...)
@@ -123,6 +134,71 @@ func TestMp3APEv2Tail(t *testing.T) {
 			t.Fatalf("duration = (%v, %v), want (%v, nil)", got, err, want)
 		}
 	})
+}
+
+func TestMp3TailPrefersID3v1OverContainedAPEv2Footer(t *testing.T) {
+	const metadataStart = 64
+	for _, bodySize := range []int{0, 128} {
+		var id3 [128]byte
+		copy(id3[:], "TAG")
+		footer := apev2TestFooter(bodySize, 0, 0)
+		copy(id3[len(id3)-len(footer):], footer[:])
+
+		data := append(make([]byte, metadataStart), id3[:]...)
+		end, err := mp3AudioEnd(bytes.NewReader(data), 0, int64(len(data)))
+		if err != nil || end != metadataStart {
+			t.Fatalf("audio end with apparent APEv2 body size %d = (%d, %v), want (%d, nil)", bodySize, end, err, metadataStart)
+		}
+	}
+}
+
+func TestMp3APEv2Structure(t *testing.T) {
+	title := apev2TestItem("Title", "标题", 0)
+	valueTooLong := bytes.Clone(title)
+	binary.LittleEndian.PutUint32(valueTooLong, 32)
+	unterminatedKey := apev2TestItem("Title", "", 0)
+	unterminatedKey = unterminatedKey[:len(unterminatedKey)-1]
+	for _, tc := range []struct {
+		name     string
+		items    []byte
+		count    uint32
+		flags    uint32
+		reserved byte
+		wantErr  error
+	}{
+		{name: "empty tag"},
+		{name: "UTF-8 item", items: title, count: 1},
+		{name: "external item", items: apev2TestItem("Reference", "file://example", 4), count: 1},
+		{name: "maximum key length", items: apev2TestItem(strings.Repeat("k", 255), "value", 0), count: 1},
+		{name: "body without items", items: []byte("unused"), wantErr: ErrInvalidMedia},
+		{name: "too many items", items: title, count: 2, wantErr: ErrInvalidMedia},
+		{name: "trailing byte", items: append(bytes.Clone(title), 0), count: 1, wantErr: ErrInvalidMedia},
+		{name: "reserved footer flag", items: title, count: 1, flags: 8, wantErr: ErrInvalidMedia},
+		{name: "reserved footer byte", items: title, count: 1, reserved: 1, wantErr: ErrInvalidMedia},
+		{name: "reserved item flag", items: apev2TestItem("Title", "value", 8), count: 1, wantErr: ErrInvalidMedia},
+		{name: "item exceeds body", items: valueTooLong, count: 1, wantErr: ErrInvalidMedia},
+		{name: "unterminated key", items: unterminatedKey, count: 1, wantErr: ErrInvalidMedia},
+		{name: "short key", items: apev2TestItem("A", "value", 0), count: 1, wantErr: ErrInvalidMedia},
+		{name: "long key", items: apev2TestItem(strings.Repeat("k", 256), "value", 0), count: 1, wantErr: ErrInvalidMedia},
+		{name: "non-ASCII key", items: apev2TestItem("标题", "value", 0), count: 1, wantErr: ErrInvalidMedia},
+		{name: "invalid UTF-8 value", items: apev2TestItem("Title", "\xc3", 0), count: 1, wantErr: ErrInvalidMedia},
+		{name: "binary item", items: apev2TestItem("Cover Art", "\x00\x01\x02", 2), count: 1, wantErr: ErrUnsupportedFormat},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			footer := apev2TestFooter(len(tc.items), tc.count, tc.flags)
+			footer[24] = tc.reserved
+			const metadataStart = 64
+			data := append(make([]byte, metadataStart), tc.items...)
+			data = append(data, footer[:]...)
+			end, err := mp3AudioEnd(bytes.NewReader(data), 0, int64(len(data)))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil && end != metadataStart {
+				t.Fatalf("audio end = %d, want %d", end, metadataStart)
+			}
+		})
+	}
 }
 
 func TestMp3ID3v2ExceedsFile(t *testing.T) {

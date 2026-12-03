@@ -71,7 +71,7 @@ need to test their own transport or storage layer; tests here do not invoke
 
 ## Supported formats
 
-- MP3 (ID3v2/ID3v1 aware; VBR requires a Xing/VBRI header)
+- MP3 (ID3v2 and ID3v1, plus APEv2 text and external reference items)
 - M4A / MP4 (audio tracks only; fragmented MP4 is rejected)
 - FLAC
 - DSF
@@ -79,6 +79,9 @@ need to test their own transport or storage layer; tests here do not invoke
 - WAV (RF64 is rejected)
 - AAC (ADTS; ADIF is rejected)
 - WebM
+
+MP3 VBR requires a Xing or VBRI header. MP3 with APEv2 binary items, including
+embedded cover art stored in such items, returns `ErrUnsupportedFormat`.
 
 MP4, FLAC and WebM carry their duration in the container. That value can be
 forged by a crafted file. This library performs only the consistency checks

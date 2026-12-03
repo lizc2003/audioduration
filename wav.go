@@ -7,8 +7,11 @@ import (
 
 const (
 	wavFormatPCM        = 0x0001
+	wavFormatIEEEFloat  = 0x0003
+	wavFormatALaw       = 0x0006
+	wavFormatMuLaw      = 0x0007
 	wavFormatExtensible = 0xfffe
-	wavPCMSubFormat     = "\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+	wavSubFormatSuffix  = "\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 )
 
 // Wav Calculate wav files duration.
@@ -95,14 +98,17 @@ func Wav(r io.ReadSeeker) (float64, error) {
 				return 0, err
 			}
 			audioFormat := binary.LittleEndian.Uint16(format[0:2])
+			channels := binary.LittleEndian.Uint16(format[2:4])
 			sampleRate := binary.LittleEndian.Uint32(format[4:8])
 			bytesPerSec = binary.LittleEndian.Uint32(format[8:12])
 			blockAlign = binary.LittleEndian.Uint16(format[12:14])
+			bitsPerSample := binary.LittleEndian.Uint16(format[14:16])
 			if sampleRate == 0 || bytesPerSec == 0 || blockAlign == 0 {
 				return 0, invalidMedia("wav: invalid sample rate, byte rate or block alignment")
 			}
-			isPCM := audioFormat == wavFormatPCM
-			if audioFormat == wavFormatExtensible {
+			extensible := audioFormat == wavFormatExtensible
+			var validBits uint16
+			if extensible {
 				// cbSize, valid bits, channel mask and the SubFormat GUID.
 				var extension [24]byte
 				if chunkSize < uint32(len(format)+len(extension)) {
@@ -115,11 +121,34 @@ func Wav(r io.ReadSeeker) (float64, error) {
 				if extensionSize < 22 || extensionSize > chunkSize-18 {
 					return 0, invalidMedia("wav: invalid fmt extension size")
 				}
-				isPCM = string(extension[8:24]) == wavPCMSubFormat
+				validBits = binary.LittleEndian.Uint16(extension[2:4])
+				// A registered WAVE format uses its tag in the first two
+				// bytes of the SubFormat GUID and shares this suffix.
+				if string(extension[10:24]) == wavSubFormatSuffix {
+					audioFormat = binary.LittleEndian.Uint16(extension[8:10])
+				}
 			}
-			// For PCM these fields are redundant and independently checkable.
-			if isPCM && uint64(bytesPerSec) != uint64(sampleRate)*uint64(blockAlign) {
-				return 0, invalidMedia("wav: PCM byte rate does not match sample rate and block alignment")
+			switch audioFormat {
+			case wavFormatPCM, wavFormatIEEEFloat, wavFormatALaw, wavFormatMuLaw:
+				if channels == 0 || bitsPerSample == 0 {
+					return 0, invalidMedia("wav: invalid channel count or bits per sample")
+				}
+				if extensible && (bitsPerSample%8 != 0 || validBits > bitsPerSample) {
+					return 0, invalidMedia("wav: invalid extensible sample width")
+				}
+				if audioFormat == wavFormatIEEEFloat && bitsPerSample != 32 && bitsPerSample != 64 {
+					return 0, invalidMedia("wav: invalid IEEE float sample width")
+				}
+				if (audioFormat == wavFormatALaw || audioFormat == wavFormatMuLaw) && bitsPerSample != 8 {
+					return 0, invalidMedia("wav: invalid G.711 sample width")
+				}
+				bytesPerSample := (uint32(bitsPerSample) + 7) / 8
+				if uint32(blockAlign) != uint32(channels)*bytesPerSample {
+					return 0, invalidMedia("wav: block alignment does not match channels and sample width")
+				}
+				if uint64(bytesPerSec) != uint64(sampleRate)*uint64(blockAlign) {
+					return 0, invalidMedia("wav: byte rate does not match sample rate and block alignment")
+				}
 			}
 			haveFmt = true
 		case "data":

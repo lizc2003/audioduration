@@ -94,6 +94,8 @@ func Ogg(r io.ReadSeeker) (float64, error) {
 	haveSerial := false
 	firstPage := true
 
+	var head [oggPageHeaderSize]byte
+	var lacing [255]byte
 	for pos := int64(0); pos < fileSize; {
 		if fileSize-pos < oggPageHeaderSize {
 			return 0, invalidMedia("ogg: truncated page header")
@@ -101,7 +103,6 @@ func Ogg(r io.ReadSeeker) (float64, error) {
 		if _, err := r.Seek(pos, io.SeekStart); err != nil {
 			return 0, err
 		}
-		var head [oggPageHeaderSize]byte
 		if err := readFull(r, head[:], "ogg: truncated page header"); err != nil {
 			return 0, err
 		}
@@ -128,7 +129,7 @@ func Ogg(r io.ReadSeeker) (float64, error) {
 		if tableEnd > fileSize {
 			return 0, invalidMedia("ogg: truncated segment table")
 		}
-		segTable := make([]byte, pageSegs)
+		segTable := lacing[:pageSegs]
 		if err := readFull(r, segTable, "ogg: truncated segment table"); err != nil {
 			return 0, err
 		}
