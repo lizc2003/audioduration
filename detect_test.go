@@ -86,6 +86,52 @@ func TestDetectLargeID3Tag(t *testing.T) {
 	}
 }
 
+func TestDetectAndMeasureWithID3Padding(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+		typ  int
+	}{
+		{"MP3", "samples/sample_cbr.mp3", TypeMp3},
+		{"ADTS", "samples/sample.aac", TypeAac},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			audio, err := os.ReadFile(tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := Duration(bytes.NewReader(audio), tc.typ)
+			if err != nil {
+				t.Fatal(err)
+			}
+			emptyTag := []byte{'I', 'D', '3', 4, 0, 0, 0, 0, 0, 0}
+			// A second tag contains bytes that resemble the other format.
+			// They must be skipped as tag data.
+			tagWithSync := []byte{'I', 'D', '3', 4, 0, 0, 0, 0, 0, 2, 0xff, 0xf1}
+			if tc.typ == TypeAac {
+				tagWithSync[11] = 0xfb
+			}
+			for _, prefix := range [][]byte{
+				append(bytes.Clone(emptyTag), 0),
+				bytes.Join([][]byte{emptyTag, make([]byte, 4097), tagWithSync, {0}}, nil),
+			} {
+				r := bytes.NewReader(append(prefix, audio...))
+				typ, err := Detect(r)
+				if err != nil || typ != tc.typ {
+					t.Fatalf("Detect = (%d, %v), want (%d, nil)", typ, err, tc.typ)
+				}
+				pos, err := r.Seek(0, io.SeekCurrent)
+				if err != nil || pos != 0 {
+					t.Fatalf("Detect left reader at (%d, %v), want (0, nil)", pos, err)
+				}
+				if got, err := Duration(r, typ); err != nil || got != want {
+					t.Fatalf("Duration = (%v, %v), want (%v, nil)", got, err, want)
+				}
+			}
+		})
+	}
+}
+
 func TestDetectGarbage(t *testing.T) {
 	cases := [][]byte{
 		nil,

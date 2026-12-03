@@ -89,7 +89,7 @@ func (r *zeroSeekFailer) Seek(offset int64, whence int) (int64, error) {
 func TestDurationPropagatesResetError(t *testing.T) {
 	resetErr := errors.New("reset failed")
 	r := &zeroSeekFailer{
-		Reader:  bytes.NewReader(makeFLAC(0, 34, 44100, 88200)),
+		Reader:  bytes.NewReader(makeFLACWithAudio(34)),
 		failAt:  2,
 		failErr: resetErr,
 	}

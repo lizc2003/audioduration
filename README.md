@@ -91,10 +91,10 @@ candidate.
 
 WAV returns `ErrUnsupportedFormat` for RF64 and other encodings.
 
-MP4, FLAC and WebM carry their duration in the container. That value can be
-forged by a crafted file. This library performs only the consistency checks
-that are possible without decoding (for example, checking a WAV data size or an
-MP3 Xing byte count against the real file length); it does not decode audio.
+MP4, FLAC and WebM carry their duration in the container. For FLAC, the parser
+checks for the first frame sync and uses the audio region's byte length and the
+available STREAMINFO size bounds to check whether the declared sample count is
+plausible. Coordinated changes to STREAMINFO can still pass these checks.
 Callers that need strong tamper resistance must decode the media or use a
 trusted source.
 

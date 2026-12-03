@@ -6,6 +6,7 @@ import (
 )
 
 // Detect identifies a supported audio container from its leading bytes.
+// For MPEG audio it also skips leading ID3v2 tags and adjacent zero padding.
 // The reader is rewound to the start before returning, whether or not the
 // format was recognized.
 func Detect(file io.ReadSeeker) (typ int, err error) {
@@ -48,23 +49,17 @@ func Detect(file io.ReadSeeker) (typ int, err error) {
 	}
 
 	if n >= 3 && string(head[0:3]) == "ID3" {
-		// The tag size lives in the first ten bytes; read the following
-		// sync word directly instead of buffering the entire tag.
 		if n < 10 {
 			return 0, ErrUnsupportedFormat
 		}
-		offset := parseID3v2Length(head[:10])
-		if _, err := file.Seek(int64(10)+offset, io.SeekStart); err != nil {
-			return 0, err
-		}
-		var sync [2]byte
-		if _, err := io.ReadFull(file, sync[:]); err != nil {
+		_, prefix, err := skipID3v2(file, head[:10])
+		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return 0, ErrUnsupportedFormat
 			}
 			return 0, err
 		}
-		return detectMPEGFrame(sync[:])
+		return detectMPEGFrame(prefix[:])
 	}
 	if n >= 2 {
 		return detectMPEGFrame(head[:2])

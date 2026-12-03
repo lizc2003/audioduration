@@ -240,26 +240,6 @@ func parseXing(r io.ReadSeeker) (Xing, error) {
 	return xing, nil
 }
 
-// parseID3v2Length Parse ID3v2 tag length in ID3v2 tag header.
-// https://id3.org/id3v2.4.0-structure
-// http://fileformats.archiveteam.org/wiki/ID3#How_to_skip_past_an_ID3v2_segment
-func parseID3v2Length(headbuf []byte) (offset int64) {
-	// ID3v2 header must be at least 10 bytes
-	if len(headbuf) < 10 {
-		return 0
-	}
-	offset = 0
-	for i := 6; i < 10; i++ {
-		offset <<= 7
-		// synchsafe: only low 7 bits are used per byte
-		offset |= int64(headbuf[i] & 0x7F)
-	}
-	if (headbuf[5]>>4)&0b0001 == 1 {
-		offset += 10
-	}
-	return
-}
-
 type mp3FrameHeader struct {
 	mpegVer         uint8
 	layer           uint8
@@ -553,9 +533,9 @@ func Mp3(r io.ReadSeeker) (float64, error) {
 		return 0, err
 	}
 	if n == len(id3) && string(id3[0:3]) == "ID3" {
-		audioStart = 10 + parseID3v2Length(id3[:])
-		if audioStart > fileSize {
-			return 0, invalidMedia("mp3: ID3v2 tag exceeds file length")
+		audioStart, _, err = skipID3v2(r, id3[:])
+		if err != nil {
+			return 0, readError(err, "mp3: truncated ID3v2 tag or missing audio data")
 		}
 	}
 

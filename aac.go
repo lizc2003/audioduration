@@ -31,9 +31,9 @@ func AAC(r io.ReadSeeker) (float64, error) {
 		if n < len(head) {
 			return 0, invalidMedia("aac: truncated ID3v2 header")
 		}
-		start = 10 + parseID3v2Length(head[:])
-		if start > fileSize {
-			return 0, invalidMedia("aac: ID3v2 tag exceeds file length")
+		start, _, err = skipID3v2(r, head[:])
+		if err != nil {
+			return 0, readError(err, "aac: truncated ID3v2 tag or missing audio data")
 		}
 	}
 
