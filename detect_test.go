@@ -92,7 +92,8 @@ func TestDetectAndMeasureWithID3Padding(t *testing.T) {
 		path string
 		typ  int
 	}{
-		{"MP3", "samples/sample_cbr.mp3", TypeMp3},
+		{"CBR MP3", "samples/sample_cbr.mp3", TypeMp3},
+		{"VBR MP3", "samples/sample_vbr.mp3", TypeMp3},
 		{"ADTS", "samples/sample.aac", TypeAac},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,7 +105,7 @@ func TestDetectAndMeasureWithID3Padding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			emptyTag := []byte{'I', 'D', '3', 4, 0, 0, 0, 0, 0, 0}
+			emptyTag := id3TestTag(4, 0, 0)
 			// A second tag contains bytes that resemble the other format.
 			// They must be skipped as tag data.
 			tagWithSync := []byte{'I', 'D', '3', 4, 0, 0, 0, 0, 0, 2, 0xff, 0xf1}
@@ -114,6 +115,8 @@ func TestDetectAndMeasureWithID3Padding(t *testing.T) {
 			for _, prefix := range [][]byte{
 				append(bytes.Clone(emptyTag), 0),
 				bytes.Join([][]byte{emptyTag, make([]byte, 4097), tagWithSync, {0}}, nil),
+				bytes.Join([][]byte{emptyTag, id3TestTag(4, 0x10, 5000), {0}}, nil),
+				id3TestTag(3, 0x10, 0),
 			} {
 				r := bytes.NewReader(append(prefix, audio...))
 				typ, err := Detect(r)
@@ -130,6 +133,70 @@ func TestDetectAndMeasureWithID3Padding(t *testing.T) {
 			}
 		})
 	}
+}
+
+func id3TestTag(version, flags byte, bodySize int) []byte {
+	tag := make([]byte, 10+bodySize)
+	copy(tag, "ID3")
+	tag[3], tag[5] = version, flags
+	tag[6], tag[7] = byte(bodySize>>21&0x7f), byte(bodySize>>14&0x7f)
+	tag[8], tag[9] = byte(bodySize>>7&0x7f), byte(bodySize&0x7f)
+	if version == 4 && flags&0x10 != 0 {
+		tag = append(tag, '3', 'D', 'I')
+		tag = append(tag, tag[3:10]...)
+	}
+	return tag
+}
+
+func TestID3MalformedPrefix(t *testing.T) {
+	tag := id3TestTag(4, 0, 0)
+	audio := adtsFrame(4, 17)
+	for _, prefix := range [][]byte{
+		[]byte("ID3\xff\x00\x00\x00\x00\x00\x00"),
+		[]byte("ID3\x04\xff\x00\x00\x00\x00\x00"),
+		[]byte("ID3\x04\x00\x00\x00\x00\x00\x80"),
+	} {
+		for _, leading := range [][]byte{nil, tag} {
+			data := bytes.Join([][]byte{leading, prefix, audio}, nil)
+			if _, err := Detect(bytes.NewReader(data)); !errors.Is(err, ErrUnsupportedFormat) {
+				t.Fatalf("Detect error = %v, want ErrUnsupportedFormat", err)
+			}
+			for _, typ := range []int{TypeMp3, TypeAac} {
+				if _, err := Duration(bytes.NewReader(data), typ); !errors.Is(err, ErrInvalidMedia) {
+					t.Fatalf("Duration type %d: error = %v, want ErrInvalidMedia", typ, err)
+				}
+			}
+		}
+	}
+	for _, suffix := range [][]byte{[]byte("ID3\x04"), {0, 0, 0}} {
+		data := append(bytes.Clone(tag), suffix...)
+		if _, err := Detect(bytes.NewReader(data)); !errors.Is(err, ErrUnsupportedFormat) {
+			t.Fatalf("Detect error = %v, want ErrUnsupportedFormat", err)
+		}
+	}
+}
+
+func TestDetectBoundsID3Reads(t *testing.T) {
+	data := id3TestTag(4, 0, 0)
+	data = append(data, make([]byte, 1<<20)...)
+	r := &countingReader{Reader: bytes.NewReader(data)}
+	if _, err := Detect(r); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("Detect error = %v, want ErrUnsupportedFormat", err)
+	}
+	if r.readBytes > 64+id3v2DetectReadLimit {
+		t.Fatalf("Detect read %d bytes, want at most %d", r.readBytes, 64+id3v2DetectReadLimit)
+	}
+}
+
+type countingReader struct {
+	*bytes.Reader
+	readBytes int
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.readBytes += n
+	return n, err
 }
 
 func TestDetectGarbage(t *testing.T) {

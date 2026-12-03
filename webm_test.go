@@ -31,11 +31,11 @@ var (
 	infoID     = []byte{0x15, 0x49, 0xA9, 0x66}
 	durationID = []byte{0x44, 0x89}
 	scaleID    = []byte{0x2A, 0xD7, 0xB1}
+	tracksID   = []byte{0x16, 0x54, 0xAE, 0x6B}
+	clusterID  = []byte{0x1F, 0x43, 0xB6, 0x75}
 )
 
-// makeWebM builds a minimal WebM. durationBits is in segment ticks (default
-// timecode scale is 1 ms).
-func makeWebM(durationBits uint64, scale []byte) []byte {
+func webmInfo(durationBits uint64, scale []byte) []byte {
 	var info []byte
 	if scale != nil {
 		info = append(info, ebmlElem(scaleID, scale)...)
@@ -43,8 +43,22 @@ func makeWebM(durationBits uint64, scale []byte) []byte {
 	var dur [8]byte
 	binary.BigEndian.PutUint64(dur[:], durationBits)
 	info = append(info, ebmlElem(durationID, dur[:])...)
-	segment := ebmlElem(segmentID, ebmlElem(infoID, info))
-	return append(ebmlElem(ebmlID, nil), segment...)
+	return ebmlElem(infoID, info)
+}
+
+func webmTracks(types ...byte) []byte {
+	var tracks []byte
+	for _, typ := range types {
+		trackType := ebmlElem([]byte{0x83}, []byte{typ})
+		tracks = append(tracks, ebmlElem([]byte{0xAE}, trackType)...)
+	}
+	return ebmlElem(tracksID, tracks)
+}
+
+func makeWebM(durationBits uint64, scale []byte) []byte {
+	timestamp := ebmlElem([]byte{0xE7}, []byte{0})
+	body := bytes.Join([][]byte{webmInfo(durationBits, scale), webmTracks(2), ebmlElem(clusterID, timestamp)}, nil)
+	return append(ebmlElem(ebmlID, nil), ebmlElem(segmentID, body)...)
 }
 
 func TestWebMValidSynthetic(t *testing.T) {
@@ -55,6 +69,63 @@ func TestWebMValidSynthetic(t *testing.T) {
 	}
 	if math.Abs(d-2.0) > 1e-9 {
 		t.Fatalf("duration = %v, want 2.0", d)
+	}
+}
+
+func TestWebMAudioTracksAndClusterBounds(t *testing.T) {
+	info := webmInfo(math.Float64bits(5000), nil)
+	timestamp := ebmlElem([]byte{0xE7}, []byte{0})
+	cluster := ebmlElem(clusterID, timestamp)
+	unknownCluster := append(bytes.Clone(clusterID), 0xff)
+	blockID := []byte{0xA3}
+	cues := ebmlElem([]byte{0x1C, 0x53, 0xBB, 0x6B}, nil)
+	for _, tc := range []struct {
+		name    string
+		tracks  []byte
+		payload []byte
+		wantErr error
+	}{
+		{"mixed", webmTracks(1, 2), cluster, nil},
+		{"video only", webmTracks(1), cluster, ErrUnsupportedFormat},
+		{"missing tracks", nil, cluster, ErrUnsupportedFormat},
+		{"missing cluster", webmTracks(2), nil, ErrInvalidMedia},
+		{"truncated cluster header", webmTracks(2), clusterID, ErrInvalidMedia},
+		{"truncated cluster payload", webmTracks(2), cluster[:len(cluster)-1], ErrInvalidMedia},
+		{"unknown cluster followed by cues", webmTracks(1, 2), bytes.Join([][]byte{unknownCluster, timestamp, cues}, nil), nil},
+		{"truncated block in unknown cluster", webmTracks(2), bytes.Join([][]byte{unknownCluster, timestamp, ebmlElemSized(blockID, 8, []byte{0x81})}, nil), ErrInvalidMedia},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unknownSegment := append(bytes.Clone(segmentID), 0xff)
+			data := bytes.Join([][]byte{ebmlElem(ebmlID, nil), unknownSegment, info, tc.tracks, tc.payload}, nil)
+			got, err := Duration(bytes.NewReader(data), TypeWebM)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil && got != 5 {
+				t.Fatalf("duration = %v, want segment duration 5", got)
+			}
+		})
+	}
+}
+
+func TestWebMSkipsClusterPayload(t *testing.T) {
+	block := ebmlElem([]byte{0xA3}, make([]byte, 1<<20))
+	info := webmInfo(math.Float64bits(2000), nil)
+	timestamp := ebmlElem([]byte{0xE7}, []byte{0})
+	payload := append(timestamp, block...)
+	for _, cluster := range [][]byte{
+		ebmlElem(clusterID, payload),
+		bytes.Join([][]byte{clusterID, {0xff}, payload}, nil),
+	} {
+		body := bytes.Join([][]byte{info, webmTracks(2), cluster}, nil)
+		data := append(ebmlElem(ebmlID, nil), ebmlElem(segmentID, body)...)
+		r := &countingReader{Reader: bytes.NewReader(data)}
+		if got, err := WebM(r); err != nil || got != 2 {
+			t.Fatalf("duration = (%v, %v), want (2, nil)", got, err)
+		}
+		if r.readBytes > 128 {
+			t.Fatalf("read %d bytes of a %d-byte file", r.readBytes, len(data))
+		}
 	}
 }
 

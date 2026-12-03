@@ -6,7 +6,8 @@ import (
 )
 
 // Detect identifies a supported audio container from its leading bytes.
-// For MPEG audio it also skips leading ID3v2 tags and adjacent zero padding.
+// For MPEG audio it also skips leading ID3v2 tags and adjacent zero padding
+// within a bounded probe.
 // The reader is rewound to the start before returning, whether or not the
 // format was recognized.
 func Detect(file io.ReadSeeker) (typ int, err error) {
@@ -52,9 +53,9 @@ func Detect(file io.ReadSeeker) (typ int, err error) {
 		if n < 10 {
 			return 0, ErrUnsupportedFormat
 		}
-		_, prefix, err := skipID3v2(file, head[:10])
+		_, prefix, err := skipID3v2(file, head[:10], id3v2DetectReadLimit)
 		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrInvalidMedia) {
 				return 0, ErrUnsupportedFormat
 			}
 			return 0, err

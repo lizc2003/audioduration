@@ -1,15 +1,24 @@
 package audioduration
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
 )
 
+// A minimal frame needs a header, one subframe and a CRC-16.
+const flacMinFrameSize = 10
+
 // FLAC calculates the duration of a FLAC stream at the reader's current position.
-// It checks the declared sample count against bounds from the audio byte length
-// and the STREAMINFO block and frame sizes when those sizes are available.
+// It checks the sample count against size bounds in STREAMINFO and the reader.
+// At a nonzero start offset, the reader may contain data after the FLAC stream,
+// so only the upper bound on the sample count is used.
 func FLAC(r io.ReadSeeker) (float64, error) {
+	start, err := r.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, err
+	}
 	var magic [4]byte
 	if err := readFull(r, magic[:], "flac: truncated header"); err != nil {
 		return 0, err
@@ -46,7 +55,9 @@ func FLAC(r io.ReadSeeker) (float64, error) {
 	maxBlock := uint64(binary.BigEndian.Uint16(si[2:4]))
 	minFrame := flacSize(si[4:7])
 	maxFrame := flacSize(si[7:10])
-	if minBlock < 16 || maxBlock < minBlock || (maxFrame > 0 && minFrame > maxFrame) {
+	if minBlock < 16 || maxBlock < minBlock ||
+		(minFrame != 0 && minFrame < flacMinFrameSize) ||
+		(maxFrame != 0 && (maxFrame < flacMinFrameSize || minFrame > maxFrame)) {
 		return 0, invalidMedia("flac: invalid STREAMINFO size bounds")
 	}
 
@@ -69,20 +80,32 @@ func FLAC(r io.ReadSeeker) (float64, error) {
 		skip = flacSize(blockHeader[1:])
 	}
 
-	audioBytes, err := flacAudioSize(r)
+	audioStart, end, err := flacAudioExtent(r)
 	if err != nil {
 		return 0, err
 	}
-	if minFrame > 0 && audioBytes < minFrame {
+	remaining := end - audioStart
+	minFrame = max(minFrame, flacMinFrameSize)
+	if remaining < minFrame {
 		return 0, invalidMedia("flac: audio is shorter than the minimum frame size")
 	}
-	// At most the last frame may have fewer than minBlock samples. A zero
-	// frame size in STREAMINFO means the corresponding bound is unknown.
-	if maxFrame > 0 && uint64((audioBytes-1)/maxFrame) > (totalSamples-1)/minBlock {
-		return 0, inconsistentDuration("flac: too few declared samples for %d audio bytes", audioBytes)
+	// The remaining bytes are an upper bound on how much audio is present.
+	if (totalSamples-1)/maxBlock+1 > uint64(remaining/minFrame) {
+		return 0, inconsistentDuration("flac: too many declared samples for %d remaining bytes", remaining)
 	}
-	if minFrame > 0 && (totalSamples-1)/maxBlock+1 > uint64(audioBytes/minFrame) {
-		return 0, inconsistentDuration("flac: too many declared samples for %d audio bytes", audioBytes)
+	if start == 0 && maxFrame > 0 {
+		// At most the last frame may have fewer than minBlock samples.
+		maxAudioBytes := int64((totalSamples-1)/minBlock+1) * maxFrame
+		if remaining > maxAudioBytes {
+			excess := remaining - maxAudioBytes
+			ok, err := flacHasTrailingData(r, audioStart, end, excess)
+			if err != nil {
+				return 0, err
+			}
+			if !ok {
+				return 0, inconsistentDuration("flac: too few declared samples for %d remaining bytes", remaining)
+			}
+		}
 	}
 	return checked(float64(totalSamples)/float64(sampleRate), nil)
 }
@@ -91,30 +114,54 @@ func flacSize(b []byte) int64 {
 	return int64(b[0])<<16 | int64(b[1])<<8 | int64(b[2])
 }
 
-func flacAudioSize(r io.ReadSeeker) (int64, error) {
-	// Even a mono constant frame needs a header, a subframe and a CRC-16.
-	var prefix [10]byte
+func flacAudioExtent(r io.ReadSeeker) (int64, int64, error) {
+	var prefix [flacMinFrameSize]byte
 	if err := readFull(r, prefix[:], "flac: missing or truncated audio data"); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if prefix[0] != 0xff || prefix[1]&0xfe != 0xf8 {
-		return 0, invalidMedia("flac: missing first frame sync")
+		return 0, 0, invalidMedia("flac: missing first frame sync")
 	}
 
 	pos, err := r.Seek(0, io.SeekCurrent)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	end, err := r.Seek(0, io.SeekEnd)
 	if errors.Is(err, errors.ErrUnsupported) {
-		remaining, err := io.Copy(io.Discard, r)
-		return int64(len(prefix)) + remaining, err
+		var remaining int64
+		remaining, err = io.Copy(io.Discard, r)
+		end = pos + remaining
 	}
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if end < pos {
-		return 0, invalidMedia("flac: truncated audio data")
+		return 0, 0, invalidMedia("flac: truncated audio data")
 	}
-	return int64(len(prefix)) + (end - pos), nil
+	return pos - int64(len(prefix)), end, nil
+}
+
+// The minimum-sample check can discount an ID3v1 tag and a bounded amount of
+// zero padding. This only relaxes the check, since audio can end in zero bytes.
+func flacHasTrailingData(r io.ReadSeeker, audioStart, end, excess int64) (bool, error) {
+	const maxPadding = 4096
+	var tail [maxPadding + id3v1TagSize]byte
+	if excess > int64(len(tail)) {
+		return false, nil
+	}
+	size := min(end-audioStart-flacMinFrameSize, int64(len(tail)))
+	if _, err := r.Seek(end-size, io.SeekStart); err != nil {
+		return false, err
+	}
+	data := tail[:size]
+	if err := readFull(r, data, "flac: truncated file tail"); err != nil {
+		return false, err
+	}
+	if tag := len(data) - id3v1TagSize; tag >= 0 && string(data[tag:tag+3]) == "TAG" {
+		data = data[:tag]
+	}
+	padding := min(maxPadding, len(data)-len(bytes.TrimRight(data, "\x00")))
+	trailing := size - int64(len(data)) + int64(padding)
+	return trailing >= excess, nil
 }

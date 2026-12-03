@@ -533,7 +533,7 @@ func Mp3(r io.ReadSeeker) (float64, error) {
 		return 0, err
 	}
 	if n == len(id3) && string(id3[0:3]) == "ID3" {
-		audioStart, _, err = skipID3v2(r, id3[:])
+		audioStart, _, err = skipID3v2(r, id3[:], 0)
 		if err != nil {
 			return 0, readError(err, "mp3: truncated ID3v2 tag or missing audio data")
 		}

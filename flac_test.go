@@ -62,6 +62,7 @@ func (r flacReaderWithoutSeekEnd) Seek(offset int64, whence int) (int64, error) 
 func TestFLACFromCurrentPosition(t *testing.T) {
 	const prefix = "envelope"
 	data := append([]byte(prefix), makeFLACWithAudio(34)...)
+	data = append(data, 'X') // The enclosing reader can outlast the embedded stream.
 	r := bytes.NewReader(data)
 	if _, err := r.Seek(int64(len(prefix)), io.SeekStart); err != nil {
 		t.Fatal(err)
@@ -96,10 +97,64 @@ func TestFLACInvalidFacts(t *testing.T) {
 }
 
 func TestFLACTruncatedStreamInfo(t *testing.T) {
-	data := makeFLAC(0, 40, 44100, 88200)
-	data = data[:len(data)-6]
+	data := makeFLACWithAudio(40)
+	data = data[:47] // STREAMINFO starts at offset 8 and declares 40 bytes.
 	if _, err := FLAC(bytes.NewReader(data)); !errors.Is(err, ErrInvalidMedia) {
 		t.Fatalf("error = %v, want ErrInvalidMedia", err)
+	}
+}
+
+func TestFLACTrailingData(t *testing.T) {
+	tag := make([]byte, id3v1TagSize)
+	copy(tag, "TAG")
+	for _, tail := range [][]byte{{0}, tag, append([]byte{0}, tag...)} {
+		data := append(makeFLACWithAudio(34), tail...)
+		if d, err := FLAC(bytes.NewReader(data)); err != nil || d != syntheticFLACDuration {
+			t.Fatalf("suffix length %d: duration = (%v, %v), want (%v, nil)", len(tail), d, err, syntheticFLACDuration)
+		}
+	}
+}
+
+func TestFLACMalformedStructure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		index int
+		value byte
+	}{
+		{"min block too small", 9, 15},
+		{"max block below min block", 9, 17},
+		{"min frame too small", 14, 9},
+		{"max frame too small", 17, 9},
+		{"max frame below min frame", 14, 13},
+		{"missing frame sync", 42, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := makeFLACWithAudio(34)
+			data[tc.index] = tc.value
+			if _, err := FLAC(bytes.NewReader(data)); !errors.Is(err, ErrInvalidMedia) {
+				t.Fatalf("error = %v, want ErrInvalidMedia", err)
+			}
+		})
+	}
+	for _, blockType := range []byte{0, 127} {
+		data := makeFLAC(0, 34, 44100, 16)
+		data = append(data, blockType|0x80, 0, 0, 0)
+		data = append(data, makeFLACWithAudio(34)[42:]...)
+		if _, err := FLAC(bytes.NewReader(data)); !errors.Is(err, ErrInvalidMedia) {
+			t.Fatalf("metadata type %d: error = %v, want ErrInvalidMedia", blockType, err)
+		}
+	}
+}
+
+func TestFLACUnknownFrameSizes(t *testing.T) {
+	data := makeFLACWithAudio(34)
+	clear(data[12:18])
+	if d, err := FLAC(bytes.NewReader(data)); err != nil || d != syntheticFLACDuration {
+		t.Fatalf("duration = (%v, %v), want (%v, nil)", d, err, syntheticFLACDuration)
+	}
+	data[25] = 17 // The 12-byte audio region can hold at most one 16-sample frame.
+	if _, err := FLAC(bytes.NewReader(data)); !errors.Is(err, ErrInconsistentDuration) {
+		t.Fatalf("error = %v, want ErrInconsistentDuration", err)
 	}
 }
 
