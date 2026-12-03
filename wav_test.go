@@ -194,6 +194,39 @@ func TestWavFixedWidthFormats(t *testing.T) {
 	}
 }
 
+func TestWavAmbisonicBFormat(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bits uint16
+		guid string
+	}{
+		{"PCM", 16, "\x01\x00\x00\x00\x21\x07\xd3\x11\x86\x44\xc8\xc1\xca\x00\x00\x00"},
+		{"IEEE float", 32, "\x03\x00\x00\x00\x21\x07\xd3\x11\x86\x44\xc8\xc1\xca\x00\x00\x00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const sampleRate = 48000
+			const channels = 4
+			const frames = 24
+			blockAlign := channels * (tc.bits / 8)
+			format := wavFmtPayload(0xfffe, sampleRate, sampleRate*uint32(blockAlign), blockAlign)
+			binary.LittleEndian.PutUint16(format[2:4], channels)
+			binary.LittleEndian.PutUint16(format[14:16], tc.bits)
+			format = binary.LittleEndian.AppendUint16(format, 22)
+			format = binary.LittleEndian.AppendUint16(format, tc.bits)
+			format = binary.LittleEndian.AppendUint32(format, 0) // No speaker mask.
+			format = append(format, tc.guid...)
+
+			body := append([]byte("WAVE"), wavChunk("fmt ", format)...)
+			body = append(body, wavChunk("data", make([]byte, frames*int(blockAlign)))...)
+			r := bytes.NewReader(wavWithBody("RIFF", body))
+			const want = float64(frames) / sampleRate
+			if d, err := Duration(r, TypeWav); err != nil || math.Abs(d-want) > 1e-9 {
+				t.Fatalf("duration = (%v, %v), want (%v, nil)", d, err, want)
+			}
+		})
+	}
+}
+
 func TestWavDuplicateFormatChunks(t *testing.T) {
 	body := append([]byte("WAVE"), wavChunk("fmt ", wavFmtPayload(1, 8000, 16000, 2))...)
 	body = append(body, wavChunk("data", make([]byte, 1600))...)
@@ -258,6 +291,7 @@ func TestWavSmallFirstDataChunk(t *testing.T) {
 func TestWavUnsupportedFormats(t *testing.T) {
 	standardSuffix := "\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 	unknownSuffix := "\x00\x00\x11\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+	ambisonicSuffix := "\x21\x07\xd3\x11\x86\x44\xc8\xc1\xca\x00\x00\x00"
 	extensible := func(tag uint16, suffix string) []byte {
 		format := wavFmtPayload(0xfffe, 48000, 48000, 2)
 		binary.LittleEndian.PutUint16(format[2:4], 2)
@@ -275,6 +309,7 @@ func TestWavUnsupportedFormats(t *testing.T) {
 		{"unknown tag", wavFmtPayload(0x1234, 8000, 8000, 1)},
 		{"extensible ADPCM", extensible(0x0002, standardSuffix)},
 		{"unknown extensible GUID", extensible(0x0001, unknownSuffix)},
+		{"unknown Ambisonic GUID", extensible(0x0006, ambisonicSuffix)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -290,10 +325,10 @@ func TestWavUnsupportedFormats(t *testing.T) {
 
 func TestWavExtensibleErrors(t *testing.T) {
 	base := func(cbSize uint16) []byte {
-		format := wavFmtPayload(0xfffe, 48000, 48000, 2)
+		format := wavFmtPayload(0xfffe, 48000, 192000, 4)
 		binary.LittleEndian.PutUint16(format[2:4], 2)
 		binary.LittleEndian.PutUint16(format[14:16], 16)
-		format = append(format, byte(cbSize), byte(cbSize>>8), 0, 0, 3, 0, 0, 0)
+		format = append(format, byte(cbSize), byte(cbSize>>8), 16, 0, 3, 0, 0, 0)
 		format = binary.LittleEndian.AppendUint32(format, wavFormatPCM)
 		return append(format, "\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"...)
 	}
@@ -309,9 +344,13 @@ func TestWavExtensibleErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			body := append([]byte("WAVE"), wavChunk("fmt ", tc.format)...)
 			body = append(body, wavChunk("data", make([]byte, 100))...)
-			wav := wavWithBody("RIFF", body)
-			if _, err := Wav(bytes.NewReader(wav)); !errors.Is(err, ErrInvalidMedia) {
+			r := bytes.NewReader(wavWithBody("RIFF", body))
+			if _, err := Wav(r); !errors.Is(err, ErrInvalidMedia) {
 				t.Fatalf("error = %v, want ErrInvalidMedia", err)
+			}
+			const fmtStart = 12 + 8 // RIFF header and fmt chunk header.
+			if pos := r.Size() - int64(r.Len()); pos > int64(fmtStart+len(tc.format)) {
+				t.Fatalf("reader position = %d, past the fmt payload", pos)
 			}
 		})
 	}
@@ -319,7 +358,7 @@ func TestWavExtensibleErrors(t *testing.T) {
 
 func TestWavInvalidFixedWidths(t *testing.T) {
 	for _, tag := range []uint16{wavFormatIEEEFloat, wavFormatALaw, wavFormatMuLaw} {
-		format := wavFmtPayload(tag, 48000, 48000, 2)
+		format := wavFmtPayload(tag, 48000, 96000, 2)
 		binary.LittleEndian.PutUint16(format[14:16], 16)
 		body := append([]byte("WAVE"), wavChunk("fmt ", format)...)
 		body = append(body, wavChunk("data", make([]byte, 100))...)

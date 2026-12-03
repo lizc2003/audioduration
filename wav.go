@@ -11,7 +11,10 @@ const (
 	wavFormatALaw       = 0x0006
 	wavFormatMuLaw      = 0x0007
 	wavFormatExtensible = 0xfffe
-	wavSubFormatSuffix  = "\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+
+	wavSubFormatSuffix         = "\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+	wavAmbisonicPCMSubFormat   = "\x01\x00\x00\x00\x21\x07\xd3\x11\x86\x44\xc8\xc1\xca\x00\x00\x00"
+	wavAmbisonicFloatSubFormat = "\x03\x00\x00\x00\x21\x07\xd3\x11\x86\x44\xc8\xc1\xca\x00\x00\x00"
 )
 
 // Wav Calculate wav files duration.
@@ -123,10 +126,14 @@ func Wav(r io.ReadSeeker) (float64, error) {
 					return 0, invalidMedia("wav: invalid fmt extension size")
 				}
 				validBits = binary.LittleEndian.Uint16(extension[2:4])
-				// A registered WAVE format uses its tag in the first two
-				// bytes of the SubFormat GUID and shares this suffix.
-				if string(extension[10:24]) == wavSubFormatSuffix {
+				// The standard SubFormat GUID embeds the WAVE format tag.
+				switch {
+				case string(extension[10:24]) == wavSubFormatSuffix:
 					audioFormat = binary.LittleEndian.Uint16(extension[8:10])
+				case string(extension[8:24]) == wavAmbisonicPCMSubFormat:
+					audioFormat = wavFormatPCM
+				case string(extension[8:24]) == wavAmbisonicFloatSubFormat:
+					audioFormat = wavFormatIEEEFloat
 				}
 			}
 			switch audioFormat {
