@@ -76,12 +76,16 @@ need to test their own transport or storage layer; tests here do not invoke
 - FLAC
 - DSF
 - Ogg (Vorbis and Opus; single logical stream only, chained or multiplexed streams are rejected)
-- WAV (RF64 is rejected)
+- WAV (PCM, IEEE float, A-law and mu-law; RF64 and other formats are rejected)
 - AAC (ADTS; ADIF is rejected)
 - WebM
 
 MP3 VBR requires a Xing or VBRI header. MP3 with APEv2 binary items, including
 embedded cover art stored in such items, returns `ErrUnsupportedFormat`.
+
+When the final 128 bytes of an MP3 start with `TAG`, ID3v1 wins. A small APEv2
+tag (tag size <= 128 bytes) that overlaps that window is treated as ID3v1 and
+may not be recognized; this priority is deliberate.
 
 MP4, FLAC and WebM carry their duration in the container. That value can be
 forged by a crafted file. This library performs only the consistency checks

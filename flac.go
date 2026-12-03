@@ -13,7 +13,7 @@ func FLAC(r io.ReadSeeker) (float64, error) {
 		return 0, err
 	}
 	if string(magic[:]) != "fLaC" {
-		return 0, invalidMedia("flac: expected 'fLaC' at file start")
+		return 0, invalidMedia("flac: expected 'fLaC' at current position")
 	}
 
 	var blockHeader [4]byte

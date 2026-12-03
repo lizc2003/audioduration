@@ -15,8 +15,9 @@ const (
 )
 
 // Wav Calculate wav files duration.
-// It parses RIFF/WAVE with fmt and data chunks. PCM and non-PCM
-// with block alignment are supported via byteRate/blockAlign.
+// It parses RIFF/WAVE with fmt and data chunks. Only fixed-width PCM, IEEE
+// float, A-law and mu-law (including WAVE_FORMAT_EXTENSIBLE) are supported;
+// other format tags return ErrUnsupportedFormat.
 func Wav(r io.ReadSeeker) (float64, error) {
 	fileSize, err := r.Seek(0, io.SeekEnd)
 	if err != nil {
@@ -149,6 +150,8 @@ func Wav(r io.ReadSeeker) (float64, error) {
 				if uint64(bytesPerSec) != uint64(sampleRate)*uint64(blockAlign) {
 					return 0, invalidMedia("wav: byte rate does not match sample rate and block alignment")
 				}
+			default:
+				return 0, unsupportedFormat("wav: unsupported format tag %d", audioFormat)
 			}
 			haveFmt = true
 		case "data":

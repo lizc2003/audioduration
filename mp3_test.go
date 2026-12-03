@@ -152,6 +152,26 @@ func TestMp3TailPrefersID3v1OverContainedAPEv2Footer(t *testing.T) {
 	}
 }
 
+func TestMp3TailTAGWindowWinsOverSmallAPEv2(t *testing.T) {
+	// Product decision: when the final 128 bytes start with TAG, ID3v1 wins.
+	// A small APEv2 tag (size <= 128) at the end is therefore not recognized,
+	// even when the implementation cannot tell it from an ID3v1 tail.
+	const prefix = 64
+	tail := make([]byte, id3v1TagSize)
+	copy(tail, "TAG")
+	footer := apev2TestFooter(0, 0, 0) // empty APEv2 tag, size 32
+	copy(tail[len(tail)-len(footer):], footer[:])
+
+	data := append(make([]byte, prefix), tail...)
+	end, err := mp3AudioEnd(bytes.NewReader(data), 0, int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end != prefix {
+		t.Fatalf("audio end = %d, want %d (ID3v1 wins in the TAG window)", end, prefix)
+	}
+}
+
 func TestMp3APEv2Structure(t *testing.T) {
 	title := apev2TestItem("Title", "标题", 0)
 	valueTooLong := bytes.Clone(title)
@@ -330,5 +350,72 @@ func TestMp3ScanAcrossBufferBoundary(t *testing.T) {
 		if math.Abs(d-want) > 1e-9 {
 			t.Fatalf("offset %d: duration = %v, want %v", offset, d, want)
 		}
+	}
+}
+
+func mp3APEv2Data(items []byte, header *[32]byte, footer [32]byte) []byte {
+	const metadataStart = 64
+	data := make([]byte, metadataStart)
+	if header != nil {
+		data = append(data, header[:]...)
+	}
+	data = append(data, items...)
+	return append(data, footer[:]...)
+}
+
+func TestMp3APEv2Negative(t *testing.T) {
+	title := apev2TestItem("Title", "value", 0)
+	footerOnly := func(items []byte, count uint32) []byte {
+		footer := apev2TestFooter(len(items), count, 0)
+		return mp3APEv2Data(items, nil, footer)
+	}
+
+	// A valid header/footer pair, then corrupt the header.
+	headerFooter := apev2TestFooter(len(title), 1, apev2HasHeader)
+	var header [32]byte
+	copy(header[:], headerFooter[:])
+	binary.LittleEndian.PutUint32(header[20:24], apev2HasHeader|apev2IsHeader)
+	badHeader := header
+	badHeader[24] = 1
+
+	smallFooter := apev2TestFooter(0, 0, 0)
+	binary.LittleEndian.PutUint32(smallFooter[12:16], 31)
+
+	bigFooter := apev2TestFooter(0, 0, 0)
+	binary.LittleEndian.PutUint32(bigFooter[12:16], uint32(64+len(bigFooter)+1))
+
+	lacksFooter := apev2TestFooter(0, 0, 0)
+	binary.LittleEndian.PutUint32(lacksFooter[20:24], 1<<30)
+	isHeader := apev2TestFooter(0, 0, 0)
+	binary.LittleEndian.PutUint32(isHeader[20:24], 1<<29)
+
+	crossing := apev2TestItem("Title", "中", 0)
+	binary.LittleEndian.PutUint32(crossing[:4], 1) // declared value size 1, actual 3 bytes
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"header mismatch", mp3APEv2Data(title, &badHeader, headerFooter)},
+		{"footer size below minimum", mp3APEv2Data(nil, nil, smallFooter)},
+		{"footer size exceeds file", mp3APEv2Data(nil, nil, bigFooter)},
+		{"lacks footer flag", mp3APEv2Data(nil, nil, lacksFooter)},
+		{"is header flag", mp3APEv2Data(nil, nil, isHeader)},
+		{"multibyte UTF-8 crosses value", footerOnly(crossing, 1)},
+	}
+	for _, key := range []string{"ID3", "TAG", "OggS", "MP+"} {
+		items := apev2TestItem(key, "value", 0)
+		cases = append(cases, struct {
+			name string
+			data []byte
+		}{"reserved key " + key, footerOnly(items, 1)})
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := mp3AudioEnd(bytes.NewReader(tc.data), 0, int64(len(tc.data))); !errors.Is(err, ErrInvalidMedia) {
+				t.Fatalf("error = %v, want ErrInvalidMedia", err)
+			}
+		})
 	}
 }

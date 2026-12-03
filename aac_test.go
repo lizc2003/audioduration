@@ -94,3 +94,18 @@ func TestAACNoSync(t *testing.T) {
 		t.Fatalf("error = %v, want ErrInvalidMedia", err)
 	}
 }
+
+func TestAACShortInput(t *testing.T) {
+	for _, n := range []int{0, 1, 6} {
+		if _, err := AAC(bytes.NewReader(make([]byte, n))); !errors.Is(err, ErrInvalidMedia) {
+			t.Fatalf("length %d: error = %v, want ErrInvalidMedia", n, err)
+		}
+	}
+
+	tag := make([]byte, 10)
+	copy(tag, "ID3")
+	tag[3] = 4
+	if _, err := AAC(bytes.NewReader(tag)); !errors.Is(err, ErrInvalidMedia) {
+		t.Fatalf("ID3-only error = %v, want ErrInvalidMedia", err)
+	}
+}

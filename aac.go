@@ -37,6 +37,10 @@ func AAC(r io.ReadSeeker) (float64, error) {
 		}
 	}
 
+	if fileSize-start < 7 {
+		return 0, invalidMedia("aac: no audio data")
+	}
+
 	// Sampling frequencies per ADTS sampling_frequency_index
 	sampleRates := []int{
 		96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
