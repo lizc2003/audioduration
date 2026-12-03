@@ -1,7 +1,7 @@
 package audioduration
 
 import (
-	"bufio"
+	"bytes"
 	"errors"
 	"io"
 )
@@ -17,51 +17,65 @@ func skipID3v2(r io.ReadSeeker, firstHeader []byte, readLimit int64) (int64, [2]
 	if err != nil {
 		return 0, prefix, err
 	}
-	if _, err := r.Seek(offset, io.SeekStart); err != nil {
-		return 0, prefix, err
-	}
 	var source io.Reader = r
 	if readLimit > 0 {
 		source = io.LimitReader(r, readLimit)
 	}
-	br := bufio.NewReader(source)
+	var header [10]byte
 	for {
-		head, err := br.Peek(3)
-		if err != nil && (!errors.Is(err, io.EOF) || len(head) < len(prefix)) {
+		if _, err := r.Seek(offset, io.SeekStart); err != nil {
 			return 0, prefix, err
 		}
-		switch {
-		case head[0] == 0:
-			// Scan the bytes already buffered, including the prefix.
-			data, _ := br.Peek(br.Buffered())
-			i := 0
-			for i < len(data) && data[i] == 0 {
-				i++
-			}
-			br.Discard(i)
-			offset += int64(i)
-		case string(head) == "ID3":
-			tag, err := br.Peek(10)
-			if err != nil {
+		n, err := io.ReadFull(source, header[:3])
+		if err == nil && header[0] == 0 {
+			var skipped int64
+			skipped, n, err = readAfterID3Padding(source, &header, n)
+			offset += skipped
+		}
+		if err != nil {
+			// An MPEG sync word can still be present at a short EOF.
+			atEnd := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+			if !atEnd || n != len(prefix) || header[0] == 0 {
 				return 0, prefix, err
 			}
-			size, err := id3v2TagSize(tag)
-			if err != nil {
-				return 0, prefix, err
-			}
-			offset += size
-			if size <= int64(br.Buffered()) {
-				br.Discard(int(size))
-				continue
-			}
-			if _, err := r.Seek(offset, io.SeekStart); err != nil {
-				return 0, prefix, err
-			}
-			br.Reset(source)
-		default:
-			copy(prefix[:], head)
+		}
+		if n < 3 || string(header[:3]) != "ID3" {
+			copy(prefix[:], header[:])
 			return offset, prefix, nil
 		}
+		if _, err := io.ReadFull(source, header[n:]); err != nil {
+			return 0, prefix, err
+		}
+		size, err := id3v2TagSize(header[:])
+		if err != nil {
+			return 0, prefix, err
+		}
+		offset += size
+	}
+}
+
+// readAfterID3Padding reads in chunks only after encountering a zero. It
+// reuses bytes already read when the padding ends in the middle of a chunk.
+func readAfterID3Padding(r io.Reader, header *[10]byte, n int) (int64, int, error) {
+	var chunk [512]byte
+	data := header[:n]
+	var skipped int64
+	for {
+		nonzero := bytes.TrimLeft(data, "\x00")
+		skipped += int64(len(data) - len(nonzero))
+		if len(nonzero) > 0 {
+			n := copy(header[:], nonzero)
+			if n >= 3 {
+				return skipped, n, nil
+			}
+			more, err := io.ReadFull(r, header[n:3])
+			return skipped, n + more, err
+		}
+		n, err := io.ReadFull(r, chunk[:])
+		if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return 0, 0, err
+		}
+		data = chunk[:n]
 	}
 }
 

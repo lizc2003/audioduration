@@ -106,6 +106,8 @@ func TestDetectAndMeasureWithID3Padding(t *testing.T) {
 				t.Fatal(err)
 			}
 			emptyTag := id3TestTag(4, 0, 0)
+			largeTag := id3TestTag(4, 0x10, 5000)
+			veryLargeTag := id3TestTag(4, 0, 100*1024)
 			// A second tag contains bytes that resemble the other format.
 			// They must be skipped as tag data.
 			tagWithSync := []byte{'I', 'D', '3', 4, 0, 0, 0, 0, 0, 2, 0xff, 0xf1}
@@ -115,7 +117,10 @@ func TestDetectAndMeasureWithID3Padding(t *testing.T) {
 			for _, prefix := range [][]byte{
 				append(bytes.Clone(emptyTag), 0),
 				bytes.Join([][]byte{emptyTag, make([]byte, 4097), tagWithSync, {0}}, nil),
-				bytes.Join([][]byte{emptyTag, id3TestTag(4, 0x10, 5000), {0}}, nil),
+				bytes.Join([][]byte{emptyTag, largeTag, {0}}, nil),
+				bytes.Join([][]byte{veryLargeTag, veryLargeTag, veryLargeTag}, nil),
+				bytes.Join([][]byte{emptyTag, largeTag, make([]byte, 4097)}, nil),
+				bytes.Join([][]byte{emptyTag, make([]byte, 514), largeTag}, nil),
 				id3TestTag(3, 0x10, 0),
 			} {
 				r := bytes.NewReader(append(prefix, audio...))
@@ -172,6 +177,27 @@ func TestID3MalformedPrefix(t *testing.T) {
 		data := append(bytes.Clone(tag), suffix...)
 		if _, err := Detect(bytes.NewReader(data)); !errors.Is(err, ErrUnsupportedFormat) {
 			t.Fatalf("Detect error = %v, want ErrUnsupportedFormat", err)
+		}
+	}
+}
+
+func TestDetectReadsOnlyID3Headers(t *testing.T) {
+	firstTag := id3TestTag(4, 0, 100)
+	largeTag := id3TestTag(4, 0x10, 100*1024)
+	audio := adtsFrame(4, 17)
+	for _, tc := range []struct {
+		tags []byte
+		want int
+	}{
+		{firstTag, 64 + 3},
+		{bytes.Join([][]byte{largeTag, largeTag, largeTag}, nil), 64 + 20 + 3},
+	} {
+		r := &countingReader{Reader: bytes.NewReader(append(bytes.Clone(tc.tags), audio...))}
+		if typ, err := Detect(r); err != nil || typ != TypeAac {
+			t.Fatalf("Detect = (%d, %v), want (%d, nil)", typ, err, TypeAac)
+		}
+		if r.readBytes != tc.want {
+			t.Fatalf("Detect read %d bytes, want %d", r.readBytes, tc.want)
 		}
 	}
 }

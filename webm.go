@@ -4,8 +4,11 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
-	"math/bits"
 )
+
+// Minimal EBML/Matroska/WebM duration reader
+// It looks for Segment(0x18538067) → Info(0x1549A966) → Duration(0x4489).
+// Duration is a 4/8-byte float expressed in TimecodeScale units.
 
 const (
 	ebmlIdEBML          uint64 = 0x1A45DFA3
@@ -13,248 +16,220 @@ const (
 	ebmlIdInfo          uint64 = 0x1549A966
 	ebmlIdDur           uint64 = 0x4489
 	ebmlIdTimeCodeScale uint64 = 0x2AD7B1
-	ebmlIdTracks        uint64 = 0x1654AE6B
-	ebmlIdTrackEntry    uint64 = 0xAE
-	ebmlIdTrackType     uint64 = 0x83
-	ebmlIdCluster       uint64 = 0x1F43B675
-	ebmlAudioTrack      uint64 = 2
 )
 
-// WebM validates the segment boundaries and presence of an audio track.
-// It returns the declared segment duration, which can include other tracks.
+// WebM returns the duration in seconds by reading the EBML structure.
 func WebM(r io.ReadSeeker) (float64, error) {
 	fileSize, err := r.Seek(0, io.SeekEnd)
 	if err != nil {
 		return 0, err
 	}
-	for pos := int64(0); pos < fileSize; {
-		elem, err := readWebMElement(r, pos, fileSize)
-		if err != nil {
-			return 0, err
-		}
-		if pos == 0 && elem.id != ebmlIdEBML {
-			return 0, invalidMedia("webm: not an EBML file")
-		}
-		if elem.id == ebmlIdSegment {
-			return readWebMSegment(r, elem)
-		}
-		if elem.unknown {
-			return 0, invalidMedia("webm: unknown-size top-level element")
-		}
-		pos = elem.end
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return 0, err
 	}
-	return 0, unsupportedFormat("webm: segment not found")
-}
 
-func readWebMSegment(r io.ReadSeeker, segment webmElement) (float64, error) {
-	var duration float64
-	var hasAudio, hasCluster bool
-	for pos := segment.start; pos < segment.end; {
-		elem, err := readWebMElement(r, pos, segment.end)
+	first := true
+	sawSegment := false
+	for cur := int64(0); cur < fileSize; {
+		if _, err := r.Seek(cur, io.SeekStart); err != nil {
+			return 0, err
+		}
+		id, size, unknown, err := readElementHeader(r)
+		if err != nil {
+			return 0, readError(err, "webm: invalid element header")
+		}
+		headerEnd, err := r.Seek(0, io.SeekCurrent)
 		if err != nil {
 			return 0, err
 		}
-		if elem.unknown && elem.id != ebmlIdCluster {
-			return 0, invalidMedia("webm: unknown-size segment child")
-		}
-		switch elem.id {
-		case ebmlIdInfo:
-			if duration == 0 {
-				duration, err = readDurationInInfo(r, elem)
+
+		if first {
+			first = false
+			if id != ebmlIdEBML {
+				return 0, invalidMedia("webm: not an EBML file")
 			}
-		case ebmlIdTracks:
-			var audio bool
-			audio, err = readWebMTracks(r, elem)
-			hasAudio = hasAudio || audio
-		case ebmlIdCluster:
-			if elem.unknown {
-				elem.end, err = readUnknownClusterEnd(r, elem)
+		}
+
+		if headerEnd > fileSize {
+			return 0, invalidMedia("webm: element header exceeds file length")
+		}
+
+		switch id {
+		case ebmlIdSegment:
+			sawSegment = true
+			segEnd := fileSize
+			if !unknown {
+				if size > uint64(fileSize-headerEnd) {
+					return 0, invalidMedia("webm: segment exceeds file length")
+				}
+				segEnd = headerEnd + int64(size)
 			}
-			hasCluster = hasCluster || elem.start < elem.end
-		}
-		if err != nil {
-			return 0, err
-		}
-		pos = elem.end
-	}
-	if duration == 0 {
-		return 0, unsupportedFormat("webm: duration not found")
-	}
-	if !hasAudio {
-		return 0, unsupportedFormat("webm: no audio track found")
-	}
-	if !hasCluster {
-		return 0, invalidMedia("webm: no cluster data")
-	}
-	return duration, nil
-}
-
-// An unknown-size Cluster ends at the next Segment child or the end of the
-// Segment. Global elements such as Void and CRC-32 can occur inside a Cluster.
-func readUnknownClusterEnd(r io.ReadSeeker, cluster webmElement) (int64, error) {
-	for pos := cluster.start; pos < cluster.end; {
-		elem, err := readWebMElement(r, pos, cluster.end)
-		if err != nil {
-			return 0, err
-		}
-		switch elem.id {
-		case ebmlIdCluster, ebmlIdInfo, ebmlIdTracks,
-			0x114D9B74, // SeekHead
-			0x1C53BB6B, // Cues
-			0x1941A469, // Attachments
-			0x1043A770, // Chapters
-			0x1254C367: // Tags
-			return pos, nil
-		}
-		if elem.unknown {
-			return 0, invalidMedia("webm: unknown-size cluster child")
-		}
-		pos = elem.end
-	}
-	return cluster.end, nil
-}
-
-func readWebMTracks(r io.ReadSeeker, tracks webmElement) (bool, error) {
-	var hasAudio bool
-	for pos := tracks.start; pos < tracks.end; {
-		elem, err := readWebMElement(r, pos, tracks.end)
-		if err != nil {
-			return false, err
-		}
-		if elem.unknown {
-			return false, invalidMedia("webm: unknown-size tracks child")
-		}
-		if elem.id == ebmlIdTrackEntry && !hasAudio {
-			typ, err := readWebMTrackType(r, elem)
+			d, found, err := readDurationInSegment(r, headerEnd, segEnd)
 			if err != nil {
-				return false, err
+				return 0, err
 			}
-			hasAudio = typ == ebmlAudioTrack
+			if found {
+				return checked(d, nil)
+			}
+			cur = segEnd
+		default:
+			if unknown {
+				return 0, invalidMedia("webm: unknown-size top-level element")
+			}
+			if size > uint64(fileSize-headerEnd) {
+				return 0, invalidMedia("webm: element exceeds file length")
+			}
+			cur = headerEnd + int64(size)
 		}
-		pos = elem.end
 	}
-	return hasAudio, nil
+
+	if !sawSegment {
+		return 0, unsupportedFormat("webm: segment not found")
+	}
+	return 0, unsupportedFormat("webm: duration not found")
 }
 
-func readWebMTrackType(r io.ReadSeeker, track webmElement) (uint64, error) {
-	for pos := track.start; pos < track.end; {
-		elem, err := readWebMElement(r, pos, track.end)
+func readDurationInSegment(r io.ReadSeeker, start, segEnd int64) (float64, bool, error) {
+	for cur := start; cur < segEnd; {
+		if _, err := r.Seek(cur, io.SeekStart); err != nil {
+			return 0, false, err
+		}
+		id, size, unknown, err := readElementHeader(r)
 		if err != nil {
-			return 0, err
+			return 0, false, readError(err, "webm: invalid segment child header")
 		}
-		if elem.unknown {
-			return 0, invalidMedia("webm: unknown-size track child")
+		headerEnd, err := r.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return 0, false, err
 		}
-		if elem.id == ebmlIdTrackType {
-			return readWebMUint(r, elem.end-elem.start)
+
+		if headerEnd > segEnd {
+			return 0, false, invalidMedia("webm: segment child header exceeds segment")
 		}
-		pos = elem.end
+		childEnd := segEnd
+		if !unknown {
+			if size > uint64(segEnd-headerEnd) {
+				return 0, false, invalidMedia("webm: segment child exceeds segment")
+			}
+			childEnd = headerEnd + int64(size)
+		}
+
+		switch id {
+		case ebmlIdInfo:
+			d, ok, err := readDurationInInfo(r, headerEnd, childEnd)
+			if err != nil {
+				return 0, false, err
+			}
+			if ok {
+				return d, true, nil
+			}
+		}
+		cur = childEnd
 	}
-	return 0, invalidMedia("webm: track type not found")
+	return 0, false, nil
 }
 
-func readDurationInInfo(r io.ReadSeeker, info webmElement) (float64, error) {
+func readDurationInInfo(r io.ReadSeeker, start, infoEnd int64) (float64, bool, error) {
 	var duration float64
-	timeScale := uint64(1000000)
+	var timeScale uint64 = 1000000
 	hasDuration := false
 
-	for pos := info.start; pos < info.end; {
-		elem, err := readWebMElement(r, pos, info.end)
+	for cur := start; cur < infoEnd; {
+		if _, err := r.Seek(cur, io.SeekStart); err != nil {
+			return 0, false, err
+		}
+		id, size, unknown, err := readElementHeader(r)
 		if err != nil {
-			return 0, err
+			return 0, false, readError(err, "webm: invalid info child header")
 		}
-		if elem.unknown {
-			return 0, invalidMedia("webm: unknown-size info child")
+		headerEnd, err := r.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return 0, false, err
 		}
-		size := elem.end - elem.start
-		switch elem.id {
+		if unknown {
+			return 0, false, invalidMedia("webm: unknown-size element inside info")
+		}
+		if headerEnd > infoEnd || size > uint64(infoEnd-headerEnd) {
+			return 0, false, invalidMedia("webm: info child exceeds info")
+		}
+		childEnd := headerEnd + int64(size)
+
+		switch id {
 		case ebmlIdDur:
-			var b [8]byte
 			if size != 4 && size != 8 {
-				return 0, invalidMedia("webm: duration has invalid size")
+				return 0, false, invalidMedia("webm: duration has invalid size")
 			}
+			var b [8]byte
 			if err := readFull(r, b[:size], "webm: truncated duration"); err != nil {
-				return 0, err
+				return 0, false, err
 			}
 			if size == 4 {
 				duration = float64(math.Float32frombits(binary.BigEndian.Uint32(b[:4])))
 			} else {
-				duration = math.Float64frombits(binary.BigEndian.Uint64(b[:]))
+				duration = math.Float64frombits(binary.BigEndian.Uint64(b[:8]))
+			}
+			if math.IsNaN(duration) || math.IsInf(duration, 0) {
+				return 0, false, invalidMedia("webm: invalid duration value")
 			}
 			hasDuration = true
 		case ebmlIdTimeCodeScale:
-			timeScale, err = readWebMUint(r, size)
-			if err != nil {
-				return 0, err
+			if size < 1 || size > 8 {
+				return 0, false, invalidMedia("webm: invalid timecode scale size")
+			}
+			var b [8]byte
+			if err := readFull(r, b[:size], "webm: truncated timecode scale"); err != nil {
+				return 0, false, err
+			}
+			timeScale = 0
+			for i := uint64(0); i < size; i++ {
+				timeScale = (timeScale << 8) | uint64(b[i])
 			}
 			if timeScale == 0 {
-				return 0, invalidMedia("webm: timecode scale is zero")
+				return 0, false, invalidMedia("webm: timecode scale is zero")
 			}
 		}
-		pos = elem.end
+		cur = childEnd
 	}
 
 	if !hasDuration {
-		return 0, unsupportedFormat("webm: info has no duration")
+		return 0, false, unsupportedFormat("webm: info has no duration")
 	}
-	return checked(duration*float64(timeScale)/1e9, nil)
+	d := duration * float64(timeScale) / 1e9
+	if !(d > 0) || math.IsNaN(d) || math.IsInf(d, 0) {
+		return 0, false, invalidMedia("webm: invalid duration %v", d)
+	}
+	return d, true, nil
 }
 
-func readWebMUint(r io.Reader, size int64) (uint64, error) {
-	var b [8]byte
-	if size < 1 || size > int64(len(b)) {
-		return 0, invalidMedia("webm: invalid unsigned integer size")
-	}
-	if err := readFull(r, b[int64(len(b))-size:], "webm: truncated unsigned integer"); err != nil {
-		return 0, err
-	}
-	return binary.BigEndian.Uint64(b[:]), nil
-}
-
-type webmElement struct {
-	id         uint64
-	start, end int64
-	unknown    bool
-}
-
-// readWebMElement leaves r at the element's payload.
-func readWebMElement(r io.ReadSeeker, pos, parentEnd int64) (webmElement, error) {
-	var elem webmElement
-	if _, err := r.Seek(pos, io.SeekStart); err != nil {
-		return elem, err
-	}
-	id, idLen, _, err := readVInt(r, false)
+func readElementHeader(r io.Reader) (uint64, uint64, bool, error) {
+	id, _, _, err := readVInt(r, false)
 	if err != nil {
-		return elem, readError(err, "webm: truncated element ID")
+		return 0, 0, false, err
 	}
-	size, sizeLen, unknown, err := readVInt(r, true)
+	size, _, unknown, err := readVInt(r, true)
 	if err != nil {
-		return elem, readError(err, "webm: truncated element size")
+		return 0, 0, false, err
 	}
-	headerLen := int64(idLen + sizeLen)
-	if headerLen > parentEnd-pos {
-		return elem, invalidMedia("webm: element header exceeds its parent")
-	}
-	start := pos + headerLen
-	end := parentEnd
-	if !unknown {
-		if size > uint64(parentEnd-start) {
-			return elem, invalidMedia("webm: element exceeds its parent")
-		}
-		end = start + int64(size)
-	}
-	return webmElement{id: id, start: start, end: end, unknown: unknown}, nil
+	return id, size, unknown, nil
 }
 
 func readVInt(r io.Reader, isMask bool) (uint64, int, bool, error) {
-	var buf [8]byte
-	if _, err := io.ReadFull(r, buf[:1]); err != nil {
+	var firstByte [1]byte
+	if _, err := io.ReadFull(r, firstByte[:]); err != nil {
 		return 0, 0, false, err
 	}
 
-	first := buf[0]
-	length := bits.LeadingZeros8(first) + 1
-	if length > len(buf) {
+	first := firstByte[0]
+
+	length := 1
+	for i := 7; i >= 0; i-- {
+		if first&(1<<uint(i)) != 0 {
+			break
+		}
+		length++
+	}
+
+	if length > 8 {
 		return 0, 0, false, invalidMedia("webm: vint length too long")
 	}
 
@@ -263,10 +238,11 @@ func readVInt(r io.Reader, isMask bool) (uint64, int, bool, error) {
 		val = uint64(first & byte(0xFF>>length))
 	}
 	if length > 1 {
-		if _, err := io.ReadFull(r, buf[1:length]); err != nil {
+		buf := make([]byte, length-1)
+		if _, err := io.ReadFull(r, buf); err != nil {
 			return 0, 0, false, err
 		}
-		for _, b := range buf[1:length] {
+		for _, b := range buf {
 			val = (val << 8) | uint64(b)
 		}
 	}

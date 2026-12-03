@@ -79,7 +79,7 @@ need to test their own transport or storage layer; tests here do not invoke
 - Ogg (Vorbis and Opus; single logical stream only, chained or multiplexed streams are rejected)
 - WAV (PCM and IEEE float, including Ambisonic B-format, plus A-law and mu-law)
 - AAC (ADTS; ADIF is rejected)
-- WebM with an audio track and cluster data, including audio/video files
+- WebM
 
 MP3 VBR requires a Xing or VBRI header. MP3 with APEv2 binary items, including
 embedded cover art stored in such items, returns `ErrUnsupportedFormat`.
@@ -93,14 +93,15 @@ candidate.
 WAV returns `ErrUnsupportedFormat` for RF64 and other encodings.
 
 WebM returns the declared segment duration, which can include video beyond
-the end of the audio. It checks segment-child boundaries and walks the element
-headers in unknown-size clusters.
+the end of the audio.
 
 FLAC checks the first frame sync and uses the remaining reader length to bound
 the sample count. At offset zero, the minimum-sample check allows a trailing
 ID3v1 tag and up to 4 KiB of zero padding. At a nonzero offset it only applies
 the maximum-sample bound, since the reader may contain data after the stream.
 Coordinated changes to STREAMINFO can still pass these consistency checks.
+Declared duration in MP4 and WebM can also be forged. Callers that need strong
+tamper resistance must decode the media or use a trusted source.
 
 ## License
 
